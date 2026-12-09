@@ -16,11 +16,10 @@ import {
   type TransferPreview,
 } from './transfer.js';
 import { GradientBars } from './components/ui/GradientBars.js';
-import { ClusterDashboard } from './components/ClusterDashboard.js';
 import { TransferProvider, useTransferState } from './context/TransferContext.js';
 import './styles.css';
 
-type AppMode = 'home' | 'send' | 'download' | 'cluster';
+type AppMode = 'home' | 'send' | 'download';
 type SendStep = 'select' | 'configure' | 'review' | 'uploading' | 'result';
 type DownloadStep = 'input' | 'ready' | 'busy' | 'done' | 'error';
 
@@ -88,9 +87,6 @@ function parseRouteFromUrl(): { mode: AppMode; fileId: string | null } {
   if (typeof window === 'undefined') return { mode: 'home', fileId: null };
   const path = window.location.pathname;
   const search = window.location.search;
-  if (path === '/cluster' || path === '/admin/cluster' || search.includes('mode=cluster')) {
-    return { mode: 'cluster', fileId: null };
-  }
   if (path === '/send' || search.includes('mode=send')) {
     return { mode: 'send', fileId: null };
   }
@@ -135,13 +131,11 @@ function App() {
       <Shell
         currentMode={mode}
         onGoHome={() => navigateTo('home', '/')}
-        onGoCluster={() => navigateTo('cluster', '/cluster')}
       >
         {mode === 'home' && (
           <HomeLanding
             onSelectSend={() => setMode('send')}
             onSelectDownload={() => setMode('download')}
-            onSelectCluster={() => navigateTo('cluster', '/cluster')}
           />
         )}
         {mode === 'send' && <SendFlow onBackToHome={() => navigateTo('home', '/')} />}
@@ -151,7 +145,6 @@ function App() {
             onBackToHome={() => navigateTo('home', '/')}
           />
         )}
-        {mode === 'cluster' && <ClusterDashboard />}
       </Shell>
     </TransferProvider>
   );
@@ -191,12 +184,10 @@ function Shell({
   children,
   currentMode,
   onGoHome,
-  onGoCluster,
 }: {
   children: React.ReactNode;
   currentMode: AppMode;
   onGoHome: () => void;
-  onGoCluster: () => void;
 }) {
   const { transferStatus, currentSweep } = useTransferState();
   return (
@@ -241,22 +232,6 @@ function Shell({
             </span>
           </a>
 
-          <nav className="topbar-nav" aria-label="Main navigation">
-            <button
-              type="button"
-              className={`nav-link-btn ${currentMode !== 'cluster' ? 'active' : ''}`}
-              onClick={onGoHome}
-            >
-              Transfers
-            </button>
-            <button
-              type="button"
-              className={`nav-link-btn ${currentMode === 'cluster' ? 'active' : ''}`}
-              onClick={onGoCluster}
-            >
-              <span className="nav-pulse-dot" /> Cluster Ops
-            </button>
-          </nav>
         </header>
 
         {children}
@@ -276,11 +251,9 @@ function Shell({
 function HomeLanding({
   onSelectSend,
   onSelectDownload,
-  onSelectCluster,
 }: {
   onSelectSend: () => void;
   onSelectDownload: () => void;
-  onSelectCluster: () => void;
 }) {
   const { triggerSweep } = useTransferState();
   const [activeCard, setActiveCard] = useState<'send' | 'download' | null>(null);
@@ -414,25 +387,6 @@ function HomeLanding({
         </div>
       </div>
 
-      <div
-        className="cluster-banner-card"
-        role="button"
-        tabIndex={0}
-        onClick={onSelectCluster}
-        onKeyDown={(e) => (e.key === 'Enter' || e.key === ' ') && onSelectCluster()}
-      >
-        <div className="cluster-banner-icon">📊</div>
-        <div className="cluster-banner-text">
-          <div className="cluster-banner-title">
-            <span>Cluster Operations &amp; Node Telemetry</span>
-            <span className="cluster-banner-badge">3-PC LAN</span>
-          </div>
-          <p className="cluster-banner-desc">
-            Monitor real-time replication topology, node heartbeats, in-flight operations, and storage capacity across PC B &amp; PC C.
-          </p>
-        </div>
-        <span className="cluster-banner-arrow">→</span>
-      </div>
     </section>
   );
 }
