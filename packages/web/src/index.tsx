@@ -17,10 +17,12 @@ import {
   type TransferPreview,
 } from './transfer.js';
 import { GradientBars } from './components/ui/GradientBars.js';
+import { LegalPage } from './components/LegalPage.js';
+import { ReportForm } from './components/ReportForm.js';
 import { TransferProvider, useTransferState } from './context/TransferContext.js';
 import './styles.css';
 
-type AppMode = 'home' | 'send' | 'download';
+type AppMode = 'home' | 'send' | 'download' | 'terms' | 'privacy';
 type SendStep = 'select' | 'configure' | 'review' | 'uploading' | 'result';
 type DownloadStep = 'input' | 'ready' | 'busy' | 'done' | 'error';
 
@@ -90,6 +92,8 @@ function parseRouteFromUrl(): { mode: AppMode } {
   if (typeof window === 'undefined') return { mode: 'home' };
   const path = window.location.pathname;
   const search = window.location.search;
+  if (path === '/terms') return { mode: 'terms' };
+  if (path === '/privacy') return { mode: 'privacy' };
   if (path === '/send' || search.includes('mode=send')) {
     return { mode: 'send' };
   }
@@ -124,12 +128,16 @@ function App() {
       <Shell
         currentMode={mode}
         onGoHome={() => navigateTo('home', '/')}
+        onNavigate={(target) => navigateTo(target, `/${target}`)}
       >
         {mode === 'home' && (
           <HomeLanding
             onSelectSend={() => setMode('send')}
             onSelectDownload={() => setMode('download')}
           />
+        )}
+        {(mode === 'terms' || mode === 'privacy') && (
+          <LegalPage kind={mode} onBack={() => navigateTo('home', '/')} />
         )}
         {mode === 'send' && <SendFlow onBackToHome={() => navigateTo('home', '/')} />}
         {mode === 'download' && (
@@ -176,10 +184,12 @@ function Shell({
   children,
   currentMode,
   onGoHome,
+  onNavigate,
 }: {
   children: React.ReactNode;
   currentMode: AppMode;
   onGoHome: () => void;
+  onNavigate: (target: 'terms' | 'privacy') => void;
 }) {
   const { transferStatus, currentSweep } = useTransferState();
   return (
@@ -232,6 +242,10 @@ function Shell({
           <div className="footer-content">
             <span>The master key stays exclusively in the URL fragment (#secret). Storage nodes retain zero keys.</span>
             <span>Max lifetime: 48h · Max size: 200MB</span>
+            <span className="footer-links">
+              <a href="/terms" onClick={(e) => { e.preventDefault(); onNavigate('terms'); }}>Terms</a>
+              <a href="/privacy" onClick={(e) => { e.preventDefault(); onNavigate('privacy'); }}>Privacy</a>
+            </span>
           </div>
         </footer>
       </main>
@@ -1393,6 +1407,7 @@ function DownloadFlow({
               Download File
             </button>
           </div>
+          {activeSecret && <ReportForm secret={activeSecret} />}
         </div>
       )}
 
@@ -1455,6 +1470,7 @@ function DownloadFlow({
                 Download Another File
               </button>
             </div>
+            {activeSecret && <ReportForm secret={activeSecret} />}
           </div>
         </div>
       )}

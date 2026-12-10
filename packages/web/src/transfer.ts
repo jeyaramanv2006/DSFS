@@ -274,3 +274,15 @@ export async function downloadFile(secret: string, options: DownloadOptions = {}
   onProgress?.({ stage: 'complete', chunkIndex: chunkCount, chunkCount, percent: 100, message: 'Decrypted and verified.' });
   return { bytes, encryptedFileName: access.encryptedFileName ?? null };
 }
+
+export type ReportCategory = 'malware' | 'illegal' | 'copyright' | 'other';
+
+/** Report a transfer to the operator. Holding the link is the proof of standing. */
+export async function reportTransfer(secret: string, category: ReportCategory, details: string): Promise<void> {
+  const { authToken } = await deriveKeys(secret);
+  await responseJson(await fetch('/api/reports', {
+    method: 'POST',
+    headers: { authorization: `Bearer ${bytesToHex(authToken)}`, 'content-type': 'application/json' },
+    body: JSON.stringify({ category, details }),
+  }));
+}

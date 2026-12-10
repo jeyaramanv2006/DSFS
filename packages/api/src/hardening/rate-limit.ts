@@ -12,6 +12,8 @@ export class RouteRateLimiter {
     private readonly rules: Record<string, RateLimitRule> = {
       init: { max: 20, windowMs: 60_000 },
       challenge: { max: 30, windowMs: 60_000 },
+      report: { max: 10, windowMs: 60_000 },
+      admin: { max: 60, windowMs: 60_000 },
       upload: { max: 120, windowMs: 60_000 },
       access: { max: 20, windowMs: 60_000 },
       download: { max: 120, windowMs: 60_000 },

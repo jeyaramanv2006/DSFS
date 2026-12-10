@@ -33,3 +33,14 @@ CREATE TABLE IF NOT EXISTS settings (
   key TEXT PRIMARY KEY,
   value TEXT NOT NULL
 );
+
+-- Abuse reports, removed together with the transfer they are about.
+CREATE TABLE IF NOT EXISTS abuse_reports (
+  id INTEGER PRIMARY KEY,
+  file_id TEXT NOT NULL REFERENCES transfers(file_id) ON DELETE CASCADE,
+  category TEXT NOT NULL,
+  details TEXT NOT NULL,
+  created_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_abuse_reports_file ON abuse_reports(file_id);

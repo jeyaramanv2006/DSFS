@@ -2461,3 +2461,59 @@ input:focus-visible {
     transform: none !important;
   }
 }
+
+/* Abuse reports and legal pages */
+.report-toggle {
+  margin-top: 16px;
+  background: none;
+  border: none;
+  padding: 0;
+  color: var(--text-secondary, #8b8f98);
+  font: inherit;
+  font-size: 0.85rem;
+  text-decoration: underline;
+  cursor: pointer;
+}
+
+.report-form {
+  margin-top: 16px;
+}
+
+.report-status {
+  margin-top: 16px;
+  font-size: 0.9rem;
+  color: var(--text-secondary, #8b8f98);
+}
+
+textarea.text-input {
+  resize: vertical;
+  font: inherit;
+}
+
+.legal-page h2 {
+  margin-bottom: 12px;
+}
+
+.legal-page h3 {
+  margin: 20px 0 8px;
+  font-size: 1rem;
+}
+
+.legal-page p,
+.legal-page li {
+  line-height: 1.6;
+  color: var(--text-secondary, #b4b8c0);
+}
+
+.legal-page ul {
+  padding-left: 20px;
+}
+
+.footer-links {
+  display: flex;
+  gap: 16px;
+}
+
+.footer-links a {
+  color: inherit;
+}

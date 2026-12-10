@@ -5,6 +5,7 @@ import { createLoggerOptions } from './hardening/logging.js';
 import type { ProofOfWork } from './hardening/proof-of-work.js';
 import { RouteRateLimiter } from './hardening/rate-limit.js';
 import { UsageGuard } from './hardening/usage.js';
+import { registerAbuseRoutes } from './routes/abuse.js';
 import { registerTransferRoutes } from './routes/transfers.js';
 import type { BlobStore } from './storage/blob-store.js';
 
@@ -13,6 +14,8 @@ export interface ApiServerOptions {
   limits?: TransferLimits;
   rateLimiter?: RouteRateLimiter;
   usage?: UsageGuard;
+  /** Enables /api/admin/* for the operator. */
+  adminToken?: string;
   /** Required for creating transfers when set (always set in production). */
   proofOfWork?: ProofOfWork;
   /**
@@ -42,6 +45,7 @@ export function buildApiServer(
     options.usage ?? new UsageGuard(database),
     options.proofOfWork,
   );
+  registerAbuseRoutes(app, database, blobs, { adminToken: options.adminToken, limiter: options.rateLimiter });
   app.get('/api/health', async () => ({ status: 'ok' }));
   return app;
 }

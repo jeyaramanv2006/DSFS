@@ -29,8 +29,14 @@ const usage = new UsageGuard(database, {
   dailyUploadBytesPerClient: positiveInt(process.env.DAILY_UPLOAD_BYTES_PER_CLIENT, 2 * 1024 ** 3),
 });
 
+const adminToken = process.env.ADMIN_TOKEN;
+if (adminToken !== undefined && adminToken.length < 32) {
+  throw new Error('ADMIN_TOKEN must be at least 32 characters (try: openssl rand -hex 32)');
+}
+
 const app = buildApiServer(database, blobs, {
   logger: true,
+  adminToken,
   limits,
   usage,
   proofOfWork: new ProofOfWork(database.getOrCreateSecret('proof-of-work'), {

@@ -138,7 +138,7 @@ export class MetadataDatabase {
     const nowIso = now.toISOString();
     return this.db.transaction((): DownloadGrant => {
       const transfer = this.findByCapability(capabilityHash);
-      if (!transfer || transfer.status === 'UPLOADING') return { result: 'NOT_FOUND' };
+      if (!transfer || transfer.status === 'UPLOADING' || transfer.status === 'DELETING') return { result: 'NOT_FOUND' };
       if (!this.isAvailable(transfer, now)) return { result: 'GONE' };
       const downloadCount = transfer.download_count + 1;
       const status: TransferStatus = downloadCount >= transfer.max_downloads ? 'CONSUMED' : 'READY';
@@ -181,6 +181,57 @@ export class MetadataDatabase {
   /** Permanently remove a transfer's metadata. */
   public deleteTransfer(fileId: string): void {
     this.db.prepare('DELETE FROM transfers WHERE file_id = ?').run(fileId);
+  }
+
+  public addAbuseReport(fileId: string, category: string, details: string, now = new Date()): void {
+    this.db.prepare(`
+      INSERT INTO abuse_reports (file_id, category, details, created_at) VALUES (?, ?, ?, ?)
+    `).run(fileId, category, details, now.toISOString());
+  }
+
+  public countAbuseReports(fileId: string): number {
+    return this.db.prepare('SELECT COUNT(*) FROM abuse_reports WHERE file_id = ?').pluck().get(fileId) as number;
+  }
+
+  /** Reported transfers, most reported first, for the operator. */
+  public listAbuseReports(): Array<{
+    fileId: string;
+    status: TransferStatus;
+    totalSizeBytes: number;
+    createdAt: string;
+    expiresAt: string;
+    downloadCount: number;
+    reports: Array<{ category: string; details: string; createdAt: string }>;
+  }> {
+    const rows = this.db.prepare(`
+      SELECT r.file_id, r.category, r.details, r.created_at AS reported_at,
+        t.status, t.total_size_bytes, t.created_at, t.expires_at, t.download_count
+      FROM abuse_reports r JOIN transfers t ON t.file_id = r.file_id
+      ORDER BY r.created_at
+    `).all() as Array<{
+      file_id: string; category: string; details: string; reported_at: string;
+      status: TransferStatus; total_size_bytes: number; created_at: string; expires_at: string; download_count: number;
+    }>;
+    const byFile = new Map<string, ReturnType<MetadataDatabase['listAbuseReports']>[number]>();
+    for (const row of rows) {
+      const entry = byFile.get(row.file_id) ?? {
+        fileId: row.file_id,
+        status: row.status,
+        totalSizeBytes: row.total_size_bytes,
+        createdAt: row.created_at,
+        expiresAt: row.expires_at,
+        downloadCount: row.download_count,
+        reports: [],
+      };
+      entry.reports.push({ category: row.category, details: row.details, createdAt: row.reported_at });
+      byFile.set(row.file_id, entry);
+    }
+    return [...byFile.values()].sort((left, right) => right.reports.length - left.reports.length);
+  }
+
+  /** Make a transfer unavailable immediately; the sweeper removes its objects. */
+  public markForDeletion(fileId: string): boolean {
+    return this.db.prepare(`UPDATE transfers SET status = 'DELETING' WHERE file_id = ?`).run(fileId).changes === 1;
   }
 
   /** A random 32-byte server secret, created on first use and kept across restarts. */
