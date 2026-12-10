@@ -1,17 +1,18 @@
 import { describe, expect, it } from 'vitest';
 import { MetadataDatabase } from '../db/database.js';
 import { buildApiServer } from '../server.js';
+import { MemoryBlobStore } from '../storage/memory-blob-store.js';
 import { createLoggerOptions, REDACTED_LOG_PATHS } from './logging.js';
 import { RouteRateLimiter } from './rate-limit.js';
 
 describe('API hardening controls', () => {
   it('enforces route-specific limits with a retry-after response', async () => {
     const database = new MetadataDatabase();
-    const app = buildApiServer(database, undefined, undefined, undefined, undefined, {
+    const app = buildApiServer(database, new MemoryBlobStore(), {
       logger: false,
       rateLimiter: new RouteRateLimiter({ init: { max: 1, windowMs: 60_000 } }),
     });
-    const payload = { authToken: 'ab'.repeat(32), totalSizeBytes: 1, chunkCount: 1, ttlSeconds: 600 };
+    const payload = { authToken: 'ab'.repeat(32), totalSizeBytes: 100, chunkCount: 1, chunkSizeBytes: 1024, ttlSeconds: 600 };
     expect((await app.inject({ method: 'POST', url: '/api/transfers', payload })).statusCode).toBe(201);
     const limited = await app.inject({ method: 'POST', url: '/api/transfers', payload });
     expect(limited.statusCode).toBe(429);
@@ -57,12 +58,13 @@ describe('API hardening controls', () => {
 
   it('rejects transfer initialization with non-positive maxDownloads', async () => {
     const database = new MetadataDatabase();
-    const app = buildApiServer(database, undefined, undefined, undefined, undefined, { logger: false });
+    const app = buildApiServer(database, new MemoryBlobStore(), { logger: false });
 
     const zeroDownloadsPayload = {
       authToken: 'ab'.repeat(32),
-      totalSizeBytes: 1,
+      totalSizeBytes: 100,
       chunkCount: 1,
+      chunkSizeBytes: 1024,
       ttlSeconds: 600,
       maxDownloads: 0,
     };

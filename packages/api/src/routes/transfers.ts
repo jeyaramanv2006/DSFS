@@ -1,64 +1,37 @@
-import type { FastifyInstance } from 'fastify';
+import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
 import { timingSafeEqual } from 'node:crypto';
-import { MetadataDatabase } from '../db/database.js';
-import type { StorageNodeClient } from '../services/storage-client.js';
-import { hashToken, isTokenHex } from '../services/tokens.js';
-import { type ChunkReplicator, ReplicationError } from '../replication/replication.js';
-import { NodeUnavailableError, type ReplicaReadService } from '../replication/read-service.js';
+import type { TransferLimits } from '../config.js';
+import type { MetadataDatabase, TransferRow } from '../db/database.js';
 import { RouteRateLimiter, rateLimit } from '../hardening/rate-limit.js';
+import { hashToken, isTokenHex } from '../services/tokens.js';
+import { chunkKey, transferPrefix, type BlobStore } from '../storage/blob-store.js';
 
-const MAX_FILE_SIZE_BYTES = 200 * 1024 * 1024;
-const DEFAULT_CHUNK_SIZE_BYTES = 4 * 1024 * 1024;
-const MAX_TTL_SECONDS = 48 * 3600; // 48 Hours maximum
-const ALLOWED_TTLS = new Set([600, 3600, 21600, 43200, 86400, 172800]);
+/** AES-GCM adds a 12-byte IV and a 16-byte tag to every chunk. */
+export const CHUNK_OVERHEAD_BYTES = 28;
+const MAX_ENCRYPTED_NAME_LENGTH = 2048;
 
 interface InitBody {
   authToken: string;
   totalSizeBytes: number;
   chunkCount: number;
-  chunkSizeBytes?: number;
+  chunkSizeBytes: number;
   encryptedFileName?: string | null;
   ttlSeconds: number;
   maxDownloads?: number;
 }
 
-interface ChunkParams {
-  fileId: string;
-  index: string;
-}
-
-interface FinalizeParams {
+interface FileIdParams {
   fileId: string;
 }
 
-interface FinalizeBody {
-  totalChunksUploaded?: number;
-}
-
-interface StatusParams {
-  fileId: string;
-}
-
-interface ResolveBody {
-  authToken?: string;
-}
-
-interface PreviewParams {
-  fileId: string;
-}
-
-interface AccessParams { fileId: string; }
-interface DownloadChunkParams { fileId: string; index: string; }
-
-function bearerToken(value: string | string[] | undefined): string | undefined {
-  if (typeof value !== 'string' || !value.startsWith('Bearer ')) {
-    return undefined;
-  }
+function bearerToken(request: FastifyRequest): string | undefined {
+  const value = request.headers.authorization;
+  if (typeof value !== 'string' || !value.startsWith('Bearer ')) return undefined;
   const token = value.slice('Bearer '.length);
   return isTokenHex(token) ? token : undefined;
 }
 
-function tokensEqual(left: string, right: string): boolean {
+function hashesEqual(left: string, right: string): boolean {
   const leftBytes = Buffer.from(left, 'hex');
   const rightBytes = Buffer.from(right, 'hex');
   return leftBytes.length === rightBytes.length && timingSafeEqual(leftBytes, rightBytes);
@@ -68,292 +41,141 @@ function isPositiveInteger(value: unknown): value is number {
   return typeof value === 'number' && Number.isSafeInteger(value) && value > 0;
 }
 
-function validateInitBody(body: Partial<InitBody>): asserts body is InitBody {
-  const chunkSizeBytes = body.chunkSizeBytes ?? DEFAULT_CHUNK_SIZE_BYTES;
-  const expectedChunkCount = isPositiveInteger(body.totalSizeBytes) && isPositiveInteger(chunkSizeBytes)
-    ? Math.ceil(body.totalSizeBytes / chunkSizeBytes)
-    : 0;
+/** Ciphertext size of chunk `index`; every chunk is full except possibly the last. */
+export function expectedChunkSize(transfer: Pick<TransferRow, 'total_size_bytes' | 'chunk_size_bytes' | 'chunk_count'>, index: number): number {
+  if (index < transfer.chunk_count - 1) return transfer.chunk_size_bytes;
+  return transfer.total_size_bytes - transfer.chunk_size_bytes * (transfer.chunk_count - 1);
+}
+
+function isValidInit(body: Partial<InitBody>, limits: TransferLimits): body is InitBody {
+  const { totalSizeBytes, chunkSizeBytes, chunkCount } = body;
   if (
     !isTokenHex(body.authToken) ||
-    !isPositiveInteger(body.totalSizeBytes) ||
-    body.totalSizeBytes > MAX_FILE_SIZE_BYTES ||
-    !isPositiveInteger(body.chunkCount) ||
-    body.chunkCount !== expectedChunkCount ||
-    !isPositiveInteger(chunkSizeBytes) ||
-    chunkSizeBytes > 10 * 1024 * 1024 ||
-    !ALLOWED_TTLS.has(body.ttlSeconds!) ||
+    !isPositiveInteger(totalSizeBytes) || totalSizeBytes > limits.maxFileSizeBytes ||
+    !isPositiveInteger(chunkSizeBytes) || chunkSizeBytes <= CHUNK_OVERHEAD_BYTES ||
+    chunkSizeBytes > limits.maxChunkSizeBytes ||
+    !isPositiveInteger(chunkCount) || chunkCount !== Math.ceil(totalSizeBytes / chunkSizeBytes) ||
+    typeof body.ttlSeconds !== 'number' || !limits.allowedTtlSeconds.includes(body.ttlSeconds) ||
     (body.maxDownloads !== undefined &&
-      (!Number.isSafeInteger(body.maxDownloads) || body.maxDownloads <= 0)) ||
-    (body.encryptedFileName !== undefined &&
-      body.encryptedFileName !== null &&
-      typeof body.encryptedFileName !== 'string')
+      (!isPositiveInteger(body.maxDownloads) || body.maxDownloads > limits.maxDownloadsLimit)) ||
+    (body.encryptedFileName !== undefined && body.encryptedFileName !== null &&
+      (typeof body.encryptedFileName !== 'string' || body.encryptedFileName.length > MAX_ENCRYPTED_NAME_LENGTH))
   ) {
-    throw new Error('invalid transfer initialization');
+    return false;
   }
+  const lastChunkSize = totalSizeBytes - chunkSizeBytes * (chunkCount - 1);
+  return lastChunkSize >= CHUNK_OVERHEAD_BYTES;
 }
 
 export function registerTransferRoutes(
   app: FastifyInstance,
   database: MetadataDatabase,
-  storageClient: StorageNodeClient,
-  replicator?: ChunkReplicator,
-  readService?: Pick<ReplicaReadService, 'getChunk'>,
+  blobs: BlobStore,
+  limits: TransferLimits,
   limiter = new RouteRateLimiter(),
 ): void {
-  app.post<{ Body: Partial<InitBody> }>('/api/transfers', { preHandler: rateLimit(limiter, 'init') }, async (request, reply) => {
-    try {
-      validateInitBody(request.body ?? {});
-      const chunkSizeBytes = request.body.chunkSizeBytes ?? DEFAULT_CHUNK_SIZE_BYTES;
-      const chunkCount = request.body.chunkCount!;
-      const transfer = database.createTransfer({
-        authToken: request.body.authToken!,
-        totalSizeBytes: request.body.totalSizeBytes!,
-        chunkCount,
-        chunkSizeBytes,
-        encryptedFileName: request.body.encryptedFileName ?? null,
-        ttlSeconds: request.body.ttlSeconds!,
-        maxDownloads: request.body.maxDownloads ?? 1,
-      });
-      return reply.code(201).send({
-        fileId: transfer.fileId,
-        status: transfer.status,
-        expiresAt: transfer.expiresAt,
-        uploadToken: transfer.uploadToken,
-        chunkUploads: Array.from({ length: chunkCount }, (_, chunkIndex) => ({
-          chunkIndex,
-          uploadUrl: `/api/transfers/${transfer.fileId}/chunks/${chunkIndex}`,
-        })),
-      });
-    } catch (error) {
-      if (error instanceof Error && error.message === 'invalid transfer initialization') {
+  const notFound = (reply: FastifyReply) => reply.code(404).send({ error: 'TRANSFER_NOT_FOUND' });
+
+  /** Look up a transfer the caller is uploading, authenticated by its upload token. */
+  const uploaderTransfer = (request: FastifyRequest<{ Params: FileIdParams }>): TransferRow | undefined => {
+    const token = bearerToken(request);
+    const transfer = database.getTransfer(request.params.fileId);
+    if (!token || !transfer || !hashesEqual(hashToken(token), transfer.upload_token_hash)) return undefined;
+    return transfer;
+  };
+
+  app.post<{ Body: Partial<InitBody> }>(
+    '/api/transfers',
+    { preHandler: rateLimit(limiter, 'init') },
+    async (request, reply) => {
+      const body = request.body ?? {};
+      if (!isValidInit(body, limits)) {
         return reply.code(400).send({ error: 'VALIDATION_ERROR' });
       }
-      if (error instanceof Error && error.message === 'DUPLICATE_CAPABILITY') {
-        return reply.code(409).send({ error: 'DUPLICATE_CAPABILITY' });
-      }
-      throw error;
-    }
-  });
-
-  app.put<{ Params: ChunkParams }>('/api/transfers/:fileId/chunks/:index', { preHandler: rateLimit(limiter, 'upload') }, async (request, reply) => {
-    const transfer = database.getTransfer(request.params.fileId);
-    const token = bearerToken(request.headers.authorization);
-    const providedHash = token ? hashToken(token) : undefined;
-    if (!transfer || !providedHash || !tokensEqual(providedHash, transfer.upload_session_hash)) {
-      return reply.code(404).send({ error: 'TRANSFER_NOT_FOUND' });
-    }
-
-    const chunkIndex = Number(request.params.index);
-    const checksum = request.headers['x-chunk-checksum-sha256'];
-    if (
-      !Number.isSafeInteger(chunkIndex) ||
-      chunkIndex < 0 ||
-      chunkIndex >= transfer.chunk_count ||
-      typeof checksum !== 'string' ||
-      !/^[a-f0-9]{64}$/i.test(checksum)
-    ) {
-      return reply.code(400).send({ error: 'VALIDATION_ERROR' });
-    }
-
-    const chunkId = `${request.params.fileId}-${chunkIndex}`;
-    let storedSizeBytes: number;
-    let replicationAcknowledged = 1;
-    if (replicator) {
-      const parts: Buffer[] = [];
-      for await (const part of request.body as AsyncIterable<Buffer | string>) {
-        parts.push(Buffer.isBuffer(part) ? part : Buffer.from(part));
-      }
-      const payload = Buffer.concat(parts);
-      database.recordPendingChunk(request.params.fileId, chunkIndex, { sizeBytes: payload.length, checksumSha256: checksum });
+      let created;
       try {
-        const result = await replicator.replicateChunk(chunkId, payload, checksum, 2);
-        storedSizeBytes = payload.length;
-        replicationAcknowledged = result.confirmedNodeIds.length;
-        database.markStoredChunk(request.params.fileId, chunkIndex, { sizeBytes: storedSizeBytes, checksumSha256: checksum });
-        database.recordClusterEvent({
-          eventType: 'CHUNK_REPLICATED',
-          severity: 'INFO',
-          fileId: request.params.fileId,
-          details: {
-            chunkId,
-            confirmedNodes: result.confirmedNodeIds,
-          },
+        created = database.createTransfer({
+          authToken: body.authToken,
+          totalSizeBytes: body.totalSizeBytes,
+          chunkCount: body.chunkCount,
+          chunkSizeBytes: body.chunkSizeBytes,
+          encryptedFileName: body.encryptedFileName ?? null,
+          ttlSeconds: body.ttlSeconds,
+          maxDownloads: body.maxDownloads ?? 1,
         });
       } catch (error) {
-        if (error instanceof ReplicationError) {
-          database.recordClusterEvent({
-            eventType: error.confirmedNodeIds.length > 0 ? 'REPLICATION_DEGRADED' : 'REPLICATION_FAILED',
-            severity: error.confirmedNodeIds.length > 0 ? 'WARN' : 'ERROR',
-            fileId: request.params.fileId,
-            details: {
-              chunkId,
-              confirmedNodes: error.confirmedNodeIds,
-              failedNodes: error.failedNodeIds,
-              requiredFactor: error.requiredFactor,
-            },
-          });
-          return reply.code(503).send({
-            error: error.confirmedNodeIds.length > 0 ? 'REPLICATION_DEGRADED' : 'REPLICATION_FAILED',
-            confirmedReplicas: error.confirmedNodeIds.length,
-            requiredReplicas: error.requiredFactor,
-          });
+        if (error instanceof Error && error.message === 'DUPLICATE_CAPABILITY') {
+          return reply.code(409).send({ error: 'DUPLICATE_CAPABILITY' });
         }
         throw error;
       }
-    } else {
-      const result = await storageClient.putChunk(chunkId, request.body as NodeJS.ReadableStream, checksum);
-      storedSizeBytes = result.sizeBytes;
-      database.recordStoredChunk(request.params.fileId, chunkIndex, result);
-    }
-    return reply.code(200).send({
-      chunkIndex,
-      storedSizeBytes,
-      checksumVerified: true,
-      replicationAcknowledged,
-    });
-  });
+      const shape = {
+        total_size_bytes: body.totalSizeBytes,
+        chunk_size_bytes: body.chunkSizeBytes,
+        chunk_count: body.chunkCount,
+      };
+      const uploadUrls = await Promise.all(Array.from({ length: body.chunkCount }, async (_, chunkIndex) => ({
+        chunkIndex,
+        url: await blobs.presignPut(
+          chunkKey(created.fileId, chunkIndex),
+          expectedChunkSize(shape, chunkIndex),
+          limits.uploadUrlTtlSeconds,
+        ),
+      })));
+      return reply.code(201).send({
+        fileId: created.fileId,
+        uploadToken: created.uploadToken,
+        expiresAt: created.expiresAt,
+        uploadUrls,
+      });
+    },
+  );
 
-  app.post<{ Params: FinalizeParams; Body: FinalizeBody }>(
+  app.post<{ Params: FileIdParams }>(
     '/api/transfers/:fileId/finalize',
     { preHandler: rateLimit(limiter, 'upload') },
     async (request, reply) => {
-      const transfer = database.getTransfer(request.params.fileId);
-      const token = bearerToken(request.headers.authorization);
-      const providedHash = token ? hashToken(token) : undefined;
-      if (!transfer || !providedHash || !tokensEqual(providedHash, transfer.upload_session_hash)) {
-        return reply.code(404).send({ error: 'TRANSFER_NOT_FOUND' });
+      const transfer = uploaderTransfer(request);
+      if (!transfer) return notFound(reply);
+      if (transfer.status !== 'UPLOADING') {
+        return transfer.status === 'READY'
+          ? reply.code(200).send({ fileId: transfer.file_id, status: 'READY', expiresAt: transfer.expires_at })
+          : notFound(reply);
       }
 
-      const uploadedCount = request.body?.totalChunksUploaded;
-      if (uploadedCount !== undefined && uploadedCount !== database.countStoredChunks(request.params.fileId)) {
-        return reply.code(400).send({ error: 'VALIDATION_ERROR' });
+      const stored = new Map((await blobs.list(transferPrefix(transfer.file_id)))
+        .map((object) => [object.key, object.sizeBytes]));
+      const missingChunkIndices: number[] = [];
+      const invalidChunkIndices: number[] = [];
+      for (let index = 0; index < transfer.chunk_count; index += 1) {
+        const size = stored.get(chunkKey(transfer.file_id, index));
+        if (size === undefined) missingChunkIndices.push(index);
+        else if (size !== expectedChunkSize(transfer, index)) invalidChunkIndices.push(index);
       }
-      const finalized = database.finalizeTransfer(request.params.fileId);
-      if (!finalized) {
-        return reply.code(409).send({ error: 'UPLOAD_INCOMPLETE' });
+      if (missingChunkIndices.length > 0 || invalidChunkIndices.length > 0) {
+        return reply.code(409).send({ error: 'UPLOAD_INCOMPLETE', missingChunkIndices, invalidChunkIndices });
       }
-      return reply.code(200).send({
-        fileId: finalized.file_id,
-        status: finalized.status,
-        expiresAt: finalized.expires_at,
-      });
+
+      database.markReady(transfer.file_id);
+      return reply.code(200).send({ fileId: transfer.file_id, status: 'READY', expiresAt: transfer.expires_at });
     },
   );
 
-  app.get<{ Params: StatusParams }>('/api/transfers/:fileId/status', { preHandler: rateLimit(limiter, 'upload') }, async (request, reply) => {
-    const transfer = database.getTransfer(request.params.fileId);
-    const token = bearerToken(request.headers.authorization);
-    const providedHash = token ? hashToken(token) : undefined;
-    if (!transfer || !providedHash || !tokensEqual(providedHash, transfer.upload_session_hash)) {
-      return reply.code(404).send({ error: 'TRANSFER_NOT_FOUND' });
-    }
-
-    const uploadedChunkIndices = database.getStoredChunkIndices(request.params.fileId);
-    const uploaded = new Set(uploadedChunkIndices);
-    const missingChunkIndices = Array.from(
-      { length: transfer.chunk_count },
-      (_, index) => index,
-    ).filter((index) => !uploaded.has(index));
-    return reply.code(200).send({
-      fileId: transfer.file_id,
-      status: transfer.status,
-      chunkCount: transfer.chunk_count,
-      uploadedChunkIndices,
-      missingChunkIndices,
-      expiresAt: transfer.expires_at,
-    });
-  });
-
-  app.post<{ Body: ResolveBody }>(
+  /** Metadata preview for a capability holder. Does not consume a download. */
+  app.post(
     '/api/transfers/resolve',
     { preHandler: rateLimit(limiter, 'access') },
     async (request, reply) => {
-      let token = bearerToken(request.headers.authorization);
-      if (!token && typeof request.body?.authToken === 'string' && isTokenHex(request.body.authToken)) {
-        token = request.body.authToken;
-      }
-      if (!token) {
-        return reply.code(404).send({ error: 'TRANSFER_NOT_FOUND' });
-      }
-
-      const capabilityHash = hashToken(token);
-      const match = database.resolveTransferByCapability(capabilityHash);
-
-      if (match === 'AMBIGUOUS') {
-        database.recordClusterEvent({
-          eventType: 'CAPABILITY_LOOKUP_AMBIGUOUS',
-          severity: 'ERROR',
-          details: { reason: 'multiple transfers matched capability hash' },
-        });
-        return reply.code(404).send({ error: 'TRANSFER_NOT_FOUND' });
-      }
-
-      if (!match) {
-        return reply.code(404).send({ error: 'TRANSFER_NOT_FOUND' });
-      }
-
-      const nowIso = new Date().toISOString();
-      if (
-        match.expires_at <= nowIso ||
-        ['EXPIRED', 'CONSUMED', 'DELETING', 'DELETED'].includes(match.status) ||
-        match.download_count >= match.max_downloads
-      ) {
-        return reply.code(410).send({ error: 'TRANSFER_GONE' });
-      }
-
-      if (match.status !== 'READY' && match.status !== 'DOWNLOADING') {
-        return reply.code(404).send({ error: 'TRANSFER_NOT_FOUND' });
-      }
-
-      return reply.code(200).send({
-        fileId: match.file_id,
-        status: match.status,
-        totalSizeBytes: match.total_size_bytes,
-        chunkCount: match.chunk_count,
-        chunkSizeBytes: match.chunk_size_bytes,
-        encryptedFileName: match.original_name_encrypted,
-        expiresAt: match.expires_at,
-        downloadCount: match.download_count,
-        maxDownloads: match.max_downloads,
-      });
-    },
-  );
-
-  app.get<{ Params: PreviewParams }>(
-    '/api/transfers/:fileId/preview',
-    { preHandler: rateLimit(limiter, 'access') },
-    async (request, reply) => {
-      const token = bearerToken(request.headers.authorization);
-      if (!token) {
-        return reply.code(404).send({ error: 'TRANSFER_NOT_FOUND' });
-      }
-
-      const transfer = database.getTransfer(request.params.fileId);
-      const capabilityHash = hashToken(token);
-      if (!transfer || !tokensEqual(capabilityHash, transfer.capability_hash)) {
-        return reply.code(404).send({ error: 'TRANSFER_NOT_FOUND' });
-      }
-
-      const nowIso = new Date().toISOString();
-      if (
-        transfer.expires_at <= nowIso ||
-        ['EXPIRED', 'CONSUMED', 'DELETING', 'DELETED'].includes(transfer.status) ||
-        transfer.download_count >= transfer.max_downloads
-      ) {
-        return reply.code(410).send({ error: 'TRANSFER_GONE' });
-      }
-
-      if (transfer.status !== 'READY' && transfer.status !== 'DOWNLOADING') {
-        return reply.code(404).send({ error: 'TRANSFER_NOT_FOUND' });
-      }
-
+      const token = bearerToken(request);
+      const transfer = token ? database.findByCapability(hashToken(token)) : undefined;
+      if (!transfer || transfer.status === 'UPLOADING' || transfer.status === 'DELETING') return notFound(reply);
+      if (!database.isAvailable(transfer)) return reply.code(410).send({ error: 'TRANSFER_GONE' });
       return reply.code(200).send({
         fileId: transfer.file_id,
-        status: transfer.status,
+        encryptedFileName: transfer.encrypted_name,
         totalSizeBytes: transfer.total_size_bytes,
         chunkCount: transfer.chunk_count,
         chunkSizeBytes: transfer.chunk_size_bytes,
-        encryptedFileName: transfer.original_name_encrypted,
         expiresAt: transfer.expires_at,
         downloadCount: transfer.download_count,
         maxDownloads: transfer.max_downloads,
@@ -361,74 +183,31 @@ export function registerTransferRoutes(
     },
   );
 
-  app.post<{ Params: AccessParams }>('/api/transfers/:fileId/access', { preHandler: rateLimit(limiter, 'access') }, async (request, reply) => {
-    const token = bearerToken(request.headers.authorization);
-    const inspection = token
-      ? database.inspectAccess(request.params.fileId, hashToken(token))
-      : 'INVALID';
-    if (inspection === 'GONE') return reply.code(410).send({ error: 'TRANSFER_GONE' });
-    if (inspection === 'IN_PROGRESS') return reply.code(409).send({ error: 'DOWNLOAD_IN_PROGRESS' });
-    const lease = token && inspection === 'AVAILABLE'
-      ? database.acquireDownloadLease(request.params.fileId, hashToken(token))
-      : undefined;
-    if (!lease) {
-      return reply.code(404).send({ error: 'TRANSFER_NOT_FOUND' });
-    }
-    return reply.code(200).send({
-      fileId: lease.transfer.file_id,
-      status: lease.transfer.status,
-      downloadToken: lease.downloadToken,
-      downloadTokenExpiresAt: lease.downloadTokenExpiresAt,
-      encryptedFileName: lease.transfer.original_name_encrypted,
-      manifest: database.getStoredChunks(request.params.fileId).map((chunk) => ({
-        chunkIndex: chunk.chunk_index,
-        sizeBytes: chunk.size_bytes,
-        checksumSha256: chunk.checksum_sha256,
-      })),
-    });
-  });
-
-  app.get<{ Params: DownloadChunkParams }>(
-    '/api/transfers/:fileId/chunks/:index',
-    { preHandler: rateLimit(limiter, 'download') },
+  /** Spend one download and hand out short-lived URLs for every chunk. */
+  app.post(
+    '/api/transfers/access',
+    { preHandler: rateLimit(limiter, 'access') },
     async (request, reply) => {
-      const transfer = database.getTransfer(request.params.fileId);
-      const token = bearerToken(request.headers.authorization);
-      const providedHash = token ? hashToken(token) : undefined;
-      if (!transfer || !providedHash || !transfer.download_token_hash ||
-        !tokensEqual(providedHash, transfer.download_token_hash) ||
-        transfer.status !== 'DOWNLOADING' ||
-        !transfer.download_lease_until || transfer.download_lease_until <= new Date().toISOString()) {
-        return reply.code(404).send({ error: 'TRANSFER_NOT_FOUND' });
-      }
-      const chunkIndex = Number(request.params.index);
-      if (!Number.isSafeInteger(chunkIndex) || chunkIndex < 0 || chunkIndex >= transfer.chunk_count) {
-        return reply.code(404).send({ error: 'TRANSFER_NOT_FOUND' });
-      }
-      try {
-        const stream = await (readService ?? storageClient).getChunk(`${request.params.fileId}-${chunkIndex}`);
-        return reply.type('application/octet-stream').send(stream);
-      } catch (error) {
-        if (error instanceof NodeUnavailableError) {
-          return reply.code(503).send({ error: error.code });
-        }
-        return reply.code(502).send({ error: 'CHUNK_UNAVAILABLE' });
-      }
+      const token = bearerToken(request);
+      if (!token) return notFound(reply);
+      const grant = database.grantDownload(hashToken(token));
+      if (grant.result === 'NOT_FOUND') return notFound(reply);
+      if (grant.result === 'GONE') return reply.code(410).send({ error: 'TRANSFER_GONE' });
+      const { transfer } = grant;
+      const downloadUrls = await Promise.all(Array.from({ length: transfer.chunk_count }, async (_, chunkIndex) => ({
+        chunkIndex,
+        url: await blobs.presignGet(chunkKey(transfer.file_id, chunkIndex), limits.downloadUrlTtlSeconds),
+      })));
+      return reply.code(200).send({
+        fileId: transfer.file_id,
+        encryptedFileName: transfer.encrypted_name,
+        totalSizeBytes: transfer.total_size_bytes,
+        chunkCount: transfer.chunk_count,
+        chunkSizeBytes: transfer.chunk_size_bytes,
+        downloadCount: transfer.download_count,
+        maxDownloads: transfer.max_downloads,
+        downloadUrls,
+      });
     },
   );
-
-  app.post<{ Params: AccessParams }>('/api/transfers/:fileId/complete', { preHandler: rateLimit(limiter, 'download') }, async (request, reply) => {
-    const token = bearerToken(request.headers.authorization);
-    const completed = token
-      ? database.completeDownload(request.params.fileId, hashToken(token))
-      : undefined;
-    if (!completed) {
-      return reply.code(404).send({ error: 'TRANSFER_NOT_FOUND' });
-    }
-    return reply.code(200).send({
-      fileId: completed.file_id,
-      status: completed.status,
-      downloadCount: completed.download_count,
-    });
-  });
 }

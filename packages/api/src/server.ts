@@ -1,43 +1,28 @@
 import Fastify, { type FastifyInstance } from 'fastify';
-import { MetadataDatabase } from './db/database.js';
-import { registerTransferRoutes } from './routes/transfers.js';
-import type { StorageNodeClient } from './services/storage-client.js';
-import { HttpStorageNodeClient } from './services/storage-client.js';
-import type { ChunkReplicator } from './replication/replication.js';
-import type { ReplicaReadService } from './replication/read-service.js';
-import { HealthMonitor } from './health/monitor.js';
-import { registerHealthRoutes } from './health/routes.js';
+import { DEFAULT_LIMITS, type TransferLimits } from './config.js';
+import type { MetadataDatabase } from './db/database.js';
 import { createLoggerOptions } from './hardening/logging.js';
 import { RouteRateLimiter } from './hardening/rate-limit.js';
+import { registerTransferRoutes } from './routes/transfers.js';
+import type { BlobStore } from './storage/blob-store.js';
 
 export interface ApiServerOptions {
   logger?: boolean;
+  limits?: TransferLimits;
   rateLimiter?: RouteRateLimiter;
-  clusterSecret?: string;
-  allowedNodeIds?: string[];
 }
 
 export function buildApiServer(
   database: MetadataDatabase,
-  storageClient?: StorageNodeClient,
-  replicator?: ChunkReplicator,
-  readService?: Pick<ReplicaReadService, 'getChunk'>,
-  healthMonitor = new HealthMonitor(database),
+  blobs: BlobStore,
   options: ApiServerOptions = {},
 ): FastifyInstance {
-  const app = Fastify({ logger: options.logger === true ? createLoggerOptions() : false });
-  const resolvedStorageClient = storageClient ?? new HttpStorageNodeClient('http://localhost:9001');
-  app.addContentTypeParser(
-    'application/octet-stream',
-    (_request, payload, done) => done(null, payload),
-  );
-  app.addHook('onClose', async () => {
-    healthMonitor.stop();
+  const app = Fastify({
+    logger: options.logger === true ? createLoggerOptions() : false,
+    // Only small JSON bodies are accepted; file bytes go straight to object storage.
+    bodyLimit: 64 * 1024,
   });
-  registerTransferRoutes(app, database, resolvedStorageClient, replicator, readService, options.rateLimiter);
-  registerHealthRoutes(app, healthMonitor, {
-    clusterSecret: options.clusterSecret,
-    allowedNodeIds: options.allowedNodeIds,
-  });
+  registerTransferRoutes(app, database, blobs, options.limits ?? DEFAULT_LIMITS, options.rateLimiter);
+  app.get('/api/health', async () => ({ status: 'ok' }));
   return app;
 }

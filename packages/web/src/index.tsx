@@ -5,6 +5,7 @@ import {
   encodeRetrievalCode,
   decodeRetrievalCode,
   isValidRetrievalCode,
+  normalizeSecret,
 } from '@voidshare/shared';
 import {
   downloadFile,
@@ -68,48 +69,44 @@ function formatDateTime(isoString: string): string {
   }
 }
 
-function parseLinkInput(input: string): { fileId: string; secret: string } | null {
+/** Extracts the secret from a share link's fragment (`…/d#<code>`). */
+function parseLinkInput(input: string): { secret: string } | null {
   const trimmed = input.trim();
-  const urlMatch = trimmed.match(/\/download\/([a-f0-9]{32})(?:#([a-f0-9]{64}))?$/i);
-  if (urlMatch && urlMatch[1] && urlMatch[2]) {
-    return { fileId: urlMatch[1], secret: urlMatch[2] };
+  const hashIndex = trimmed.indexOf('#');
+  if (hashIndex === -1) return null;
+  try {
+    return { secret: normalizeSecret(trimmed.slice(hashIndex + 1)) };
+  } catch {
+    return null;
   }
-
-  const directMatch = trimmed.match(/^([a-f0-9]{32})#([a-f0-9]{64})$/i);
-  if (directMatch && directMatch[1] && directMatch[2]) {
-    return { fileId: directMatch[1], secret: directMatch[2] };
-  }
-
-  return null;
 }
 
-function parseRouteFromUrl(): { mode: AppMode; fileId: string | null } {
-  if (typeof window === 'undefined') return { mode: 'home', fileId: null };
+function secretFromLocation(): string {
+  if (typeof window === 'undefined') return '';
+  return parseLinkInput(window.location.href)?.secret ?? '';
+}
+
+function parseRouteFromUrl(): { mode: AppMode } {
+  if (typeof window === 'undefined') return { mode: 'home' };
   const path = window.location.pathname;
   const search = window.location.search;
   if (path === '/send' || search.includes('mode=send')) {
-    return { mode: 'send', fileId: null };
+    return { mode: 'send' };
   }
-  if (path === '/download' || search.includes('mode=download')) {
-    return { mode: 'download', fileId: null };
+  if (path === '/d' || path.startsWith('/download') || search.includes('mode=download')) {
+    return { mode: 'download' };
   }
-  const match = path.match(/^\/download\/([a-f0-9]{32})$/i);
-  if (match?.[1]) {
-    return { mode: 'download', fileId: match[1] };
-  }
-  return { mode: 'home', fileId: null };
+  return { mode: 'home' };
 }
 
 function App() {
   const initial = parseRouteFromUrl();
   const [mode, setMode] = useState<AppMode>(initial.mode);
-  const [pathFileId, setPathFileId] = useState<string | null>(initial.fileId);
 
   useEffect(() => {
     const onPopState = () => {
       const parsed = parseRouteFromUrl();
       setMode(parsed.mode);
-      setPathFileId(parsed.fileId);
     };
     window.addEventListener('popstate', onPopState);
     return () => window.removeEventListener('popstate', onPopState);
@@ -120,10 +117,6 @@ function App() {
       window.history.pushState({}, '', url);
     }
     setMode(newMode);
-    if (newMode === 'download') {
-      const parsed = parseRouteFromUrl();
-      setPathFileId(parsed.fileId);
-    }
   };
 
   return (
@@ -141,7 +134,6 @@ function App() {
         {mode === 'send' && <SendFlow onBackToHome={() => navigateTo('home', '/')} />}
         {mode === 'download' && (
           <DownloadFlow
-            initialFileId={pathFileId}
             onBackToHome={() => navigateTo('home', '/')}
           />
         )}
@@ -857,14 +849,14 @@ function SendResultCard({
   const [copiedLink, setCopiedLink] = useState(false);
   const [copiedCode, setCopiedCode] = useState(false);
 
-  const shareLink = useMemo(
-    () => `${window.location.origin}/download/${result.fileId}#${result.secret}`,
-    [result],
-  );
-
   const retrievalCode = useMemo(
     () => result.retrievalCode || encodeRetrievalCode(result.secret),
     [result],
+  );
+
+  const shareLink = useMemo(
+    () => `${window.location.origin}/d#${retrievalCode}`,
+    [retrievalCode],
   );
 
   const copyLink = async () => {
@@ -986,26 +978,24 @@ function SendResultCard({
 
 // 3. RECEIVER FLOW: Download a File
 function DownloadFlow({
-  initialFileId,
   onBackToHome,
 }: {
-  initialFileId: string | null;
   onBackToHome: () => void;
 }) {
   const { startTransfer, updateTransfer, finishTransfer } = useTransferState();
-  const initialSecret = typeof window !== 'undefined' ? window.location.hash.slice(1) : '';
+  const [initialSecret] = useState<string>(secretFromLocation);
   const [entryTab, setEntryTab] = useState<'link' | 'code'>(
     typeof window !== 'undefined' && window.location.search.includes('tab=code') ? 'code' : 'link',
   );
   const [linkInput, setLinkInput] = useState<string>(
-    initialFileId && initialSecret ? `${window.location.origin}/download/${initialFileId}#${initialSecret}` : '',
+    initialSecret ? window.location.href : '',
   );
   const [codeInput, setCodeInput] = useState<string>('');
 
-  const [activeFileId, setActiveFileId] = useState<string | null>(initialFileId);
+  const [activeFileId, setActiveFileId] = useState<string | null>(null);
   const [activeSecret, setActiveSecret] = useState<string>(initialSecret);
   const [previewMeta, setPreviewMeta] = useState<TransferPreview | null>(null);
-  const [step, setStep] = useState<DownloadStep>(initialFileId && initialSecret ? 'ready' : 'input');
+  const [step, setStep] = useState<DownloadStep>(initialSecret ? 'ready' : 'input');
   const [resolving, setResolving] = useState<boolean>(false);
   
   const [progress, setProgress] = useState<DownloadProgress | null>(null);
@@ -1024,9 +1014,9 @@ function DownloadFlow({
 
   // Automatically resolve preview if loaded with direct URL
   useEffect(() => {
-    if (initialFileId && initialSecret) {
+    if (initialSecret) {
       setResolving(true);
-      resolveTransfer(initialSecret, initialFileId)
+      resolveTransfer(initialSecret)
         .then((preview) => {
           setActiveFileId(preview.fileId);
           setActiveSecret(initialSecret);
@@ -1043,7 +1033,7 @@ function DownloadFlow({
         })
         .finally(() => setResolving(false));
     }
-  }, [initialFileId, initialSecret]);
+  }, [initialSecret]);
 
   // Handle Share Link submission
   const handleAccessLink = async (e?: React.FormEvent) => {
@@ -1063,15 +1053,15 @@ function DownloadFlow({
       setErrorDetails({
         title: 'Invalid Sharing Link',
         message: 'The link format is unrecognized or missing its #secret decryption key.',
-        hint: 'Please paste the full sharing link (e.g. http://.../download/id#secret) or switch to the Retrieval Code tab.',
+        hint: 'Please paste the full sharing link (e.g. https://…/d#code) or switch to the Retrieval Code tab.',
       });
       return;
     }
 
     setResolving(true);
     try {
-      const preview = await resolveTransfer(parsed.secret, parsed.fileId);
-      setActiveFileId(parsed.fileId);
+      const preview = await resolveTransfer(parsed.secret);
+      setActiveFileId(preview.fileId);
       setActiveSecret(parsed.secret);
       setPreviewMeta(preview);
       setStep('ready');
@@ -1152,7 +1142,7 @@ function DownloadFlow({
     startTransfer(transferId, 'download');
 
     try {
-      const result = await downloadFile(activeFileId, activeSecret, {
+      const result = await downloadFile(activeSecret, {
         onProgress: (p) => {
           setProgress(p);
           updateTransfer(transferId, p.percent);
@@ -1170,7 +1160,9 @@ function DownloadFlow({
       anchor.href = URL.createObjectURL(blob);
       anchor.download = name;
       anchor.click();
-      URL.revokeObjectURL(anchor.href);
+      // Revoking immediately can cancel the save in Firefox and Safari.
+      const objectUrl = anchor.href;
+      window.setTimeout(() => URL.revokeObjectURL(objectUrl), 60_000);
 
       finishTransfer(transferId, 'completed');
       activeDownloadIdRef.current = null;
@@ -1260,7 +1252,7 @@ function DownloadFlow({
                 <input
                   type="text"
                   className="text-input"
-                  placeholder="Paste sharing link (http://.../download/id#secret)"
+                  placeholder="Paste sharing link (https://…/d#code)"
                   value={linkInput}
                   onChange={(e) => setLinkInput(e.target.value)}
                   autoFocus
