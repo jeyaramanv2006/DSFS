@@ -38,3 +38,17 @@ Major decisions for VoidShare. Each entry records status, context, the choice, a
 ## D6. Data minimisation
 - **Status:** Confirmed (follows from "anonymous and ephemeral" requirement)
 - **Decision:** Expired/consumed transfers are hard-deleted (rows and objects). No persistent event log. Request logs exclude IP addresses and fileIds. No third-party assets (fonts self-hosted).
+
+## D7. Short share links and streaming downloads
+- **Status:** Confirmed (part of the approved hosting plan)
+- **Decision:** Share links are `/d#<43-char base64url secret>`, with the transfer id omitted from the URL. The server resolves transfers by capability hash. Downloads stream to disk via a service worker, falling back to the File System Access API, then to an in-memory save limited to 512 MiB.
+- **Trade-offs:** The service worker needs real HTTPS. Browsers without either streaming path are limited to smaller files.
+
+## D8. Self-hosted proof-of-work instead of a third-party CAPTCHA
+- **Status:** Confirmed (user chose the moderate anti-abuse posture and $0, no third-party services)
+- **Decision:** HMAC-signed, single-use SHA-256 proof-of-work challenges (`POW_DIFFICULTY` leading zero bits, default 18) are required to create a transfer.
+- **Trade-offs:** Raises the cost of scripted bulk uploads, but doesn't stop a determined attacker the way an interactive CAPTCHA would. Takes a second or two on slow phones.
+
+## Open questions
+- **Question:** Verify on the chosen provider (R2 or B2) that presigned PUTs enforce the signed `content-length`. `finalize` re-checks every object's size regardless.
+- **Risk:** The Terms and Privacy pages are plain-language templates, not legal advice. Review them for the operator's jurisdiction before launch.

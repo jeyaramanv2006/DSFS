@@ -12,36 +12,35 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## Commands
 
-npm workspaces monorepo (ESM, TypeScript, Node ≥20; the servers use `process.loadEnvFile`).
+npm workspaces monorepo (ESM, TypeScript, Node ≥22).
 
 ```bash
 npm install
-npm test                                    # vitest run over packages/*/src/**/*.test.ts (root vitest.config.ts)
-npx vitest run packages/api/src/placement/ring.test.ts   # single file
-npx vitest run -t "fails over"              # tests matching a name
-npm run build                               # tsc in every workspace; web also runs vite build
+npm test                                         # vitest over packages/*/src/**/*.test.ts (root vitest.config.ts)
+npx vitest run packages/api/src/routes/transfers.test.ts   # single file
+npx vitest run -t "download limit"               # tests matching a name
+npm run build                                    # api (tsc + copies schema.sql), shared (tsc), web (tsc + vite)
 
-npm run dev:nodes                           # storage nodes node-1..3 on :9001–9003 (scripts/run-storage-nodes.mjs)
-npm run dev -w packages/api                 # coordinator on :8080 (tsx src/main.ts)
-npm run dev -w packages/web                 # Vite on :5173, HTTPS via plugin-basic-ssl, proxies /api → :8080
+docker compose -f docker-compose.dev.yml up -d   # MinIO bucket on :9000 for local dev
+npm run dev:api                                  # API on :8080 (tsx src/main.ts), loads ./.env or packages/api/.env
+npm run dev:web                                  # Vite on https://localhost:5173, proxies /api -> :8080
 ```
 
-There is no lint script. `STORAGE_CLUSTER_SECRET` must match between the coordinator and the nodes. Both servers auto-load the first `.env` found among `packages/<pkg>/.env`, `./.env` (cwd), and the package's own directory. Templates: `.env.example`, and `config/pc-*.env.example` for the 3-machine LAN setup.
+There is no lint script. `npx tsc -p packages/<pkg> --noEmit` typechecks a package. The web typecheck needs `packages/shared/dist`, so build shared first. Production runs `docker compose up -d --build` (app + Caddy). See README "Deploying for free".
 
 ## Architecture
 
-Zero-knowledge, replicated file transfer. Three runtime tiers:
+Hosted, anonymous, ephemeral file sharing. The server never handles file bytes or keys.
 
-1. **Browser (`packages/web`)**: generates a 32-byte secret, splits the file into 4 MiB chunks, and encrypts each with AES-256-GCM using `@voidshare/shared` crypto. The secret lives only in the URL fragment or in a `vs1-…` retrieval code. The server only ever sees `SHA-256`-derived capability hashes. Chunk AAD binds file/index/total count so that swapped ciphertexts fail authentication. `index.tsx` is a single large component file with hand-rolled path routing (`/cluster` → `ClusterDashboard`). Vite aliases `@voidshare/shared` straight to `../shared/src/index.ts`, so no build is needed for dev.
-2. **Coordinator (`packages/api`)**: Fastify plus better-sqlite3 (`src/db/schema.sql`, wrapped by `MetadataDatabase`). `main.ts` is the composition root. It parses `STORAGE_NODES` (`id=url,…`) and wires `PlacementService` (consistent hash ring, virtual nodes, RF=2), `ReplicationService` (a chunk is `STORED` only after **both** replicas confirm; a transfer becomes `READY` when all chunks are stored), `ReplicaReadService` (read failover to the surviving replica, logs a `cluster_events` row), `HealthMonitor` (heartbeat age → HEALTHY/UNHEALTHY/UNAVAILABLE; `onNodeRecovered` triggers recovery and reconciliation), and `BackgroundWorkerManager` running `ExpirationSweeper`, `StorageReconciler` (purges `ORPHANED_PENDING_DELETE` chunks) and `RecoveryService`. `server.ts#buildApiServer` takes all of these as injectable dependencies; tests construct it with fakes.
-3. **Storage node (`packages/storage-node`)**: a minimal Fastify chunk daemon (`PUT/GET/DELETE /chunks/:id`, `/health`) behind an `IStorageNode` interface (`storage.ts`). It sends bearer-authenticated heartbeats to `POST /api/nodes/heartbeat`, with constant-time secret comparison.
-
-Transfer lifecycle (statuses in `transfers.status`): `CREATING → UPLOADING → READY → DOWNLOADING → CONSUMED/EXPIRED → DELETING`, plus `FAILED`. Download leases (`download_lease_until`) keep the sweeper away from active downloads.
-
-`packages/cli` is a programmatic client. `two-pc-e2e.test.ts` builds a whole in-process cluster by importing api and storage-node **source** via relative paths, using an in-memory `IStorageNode`. It is the reference for end-to-end/failover test setup.
+- **Browser (`packages/web`)**: generates a 32-byte secret and uses HKDF (`packages/shared/src/crypto.ts`) to derive the encryption key, the filename key and an auth token. It encrypts 4 MiB chunks with AES-256-GCM; the AAD binds the fileId, chunk index and chunk count. It PUTs ciphertext straight to the bucket with presigned URLs. Share links are `/d#<43-char base64url code>`; the fragment never reaches the server. `index.tsx` is one large component file with hand-rolled routing (`/`, `/send`, `/d`, `/terms`, `/privacy`). `save.ts` streams decrypted downloads through `public/sw.js` (service worker), `showSaveFilePicker`, or an in-memory fallback. Vite aliases `@voidshare/shared` to its source.
+- **API (`packages/api`)**: Fastify + better-sqlite3. `main.ts` is the composition root (env → `S3BlobStore`, `UsageGuard`, `ProofOfWork`, `ExpirationSweeper`). `server.ts#buildApiServer(database, blobStore, options)` takes everything by injection; tests pass `MemoryBlobStore` and a `RouteRateLimiter({})`. It also serves `packages/web/dist` (SPA fallback) and sends a strict CSP whose `connect-src` is the bucket origin (`hardening/security-headers.ts`).
+- **Transfer lifecycle** (`transfers.status`): `UPLOADING → READY → CONSUMED`, plus `DELETING` while objects are removed. `POST /api/transfers/access` spends a download atomically (`grantDownload`) and returns presigned GETs; there is no completion call. The sweeper (`cleanup/cleanup.ts`) deletes the objects and then **hard-deletes** the row. Consumed and expired transfers are kept for `DOWNLOAD_URL_TTL_SECONDS` after the last grant, so in-flight downloads can finish.
+- **Abuse controls**: per-route in-memory rate limits (`hardening/rate-limit.ts`); a global storage cap plus a per-client daily quota keyed by an HMAC of the IP (`hardening/usage.ts`); HMAC-signed single-use proof-of-work challenges (`hardening/proof-of-work.ts`, solved by `packages/shared/src/pow.ts`); link-holder abuse reports; and `ADMIN_TOKEN`-gated takedown (`routes/abuse.ts`).
+- **Schema** (`db/schema.sql`, version in `PRAGMA user_version`): `MetadataDatabase` drops the retired v1 cluster tables on first start. Server secrets (IP-hash and proof-of-work keys) live in the `settings` table.
 
 ## Gotchas
 
-- The README's timing defaults are stale compared with the code. The code uses a 2000 ms node heartbeat interval and 6000/12000 ms unhealthy/unavailable thresholds. `dev:nodes` starts 3 nodes, but the coordinator's default `STORAGE_NODES` lists only node-1 and node-2.
-- Relative imports inside the Node packages use `.js` extensions (NodeNext resolution).
-- Only `@voidshare/shared` is consumed as a workspace package (by web and cli). The api package does not depend on it.
+- Relative imports in the Node packages use `.js` extensions (NodeNext). API tests import shared code by relative source path (`../../../shared/src/index.js`); the api package does not depend on `@voidshare/shared` at runtime.
+- `packages/api/tsconfig.json` sets `rootDir`/`outDir` and excludes tests. The base tsconfig's `outDir` would otherwise resolve to the repo root.
+- Never log IPs, fileIds or tokens: `hardening/logging.ts` anonymizes request URLs and redacts auth fields.
+- The Vite dev server's self-signed certificate stops the service worker from registering, so streaming downloads only work over real HTTPS.
