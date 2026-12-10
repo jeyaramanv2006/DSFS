@@ -20,3 +20,16 @@ CREATE TABLE IF NOT EXISTS transfers (
 
 CREATE INDEX IF NOT EXISTS idx_transfers_status_expires_at
   ON transfers(status, expires_at);
+
+-- Bytes each client (keyed by a salted hash of its IP) declared per UTC day.
+CREATE TABLE IF NOT EXISTS upload_quota (
+  client_hash TEXT NOT NULL,
+  day TEXT NOT NULL,
+  bytes INTEGER NOT NULL,
+  PRIMARY KEY (client_hash, day)
+);
+
+CREATE TABLE IF NOT EXISTS settings (
+  key TEXT PRIMARY KEY,
+  value TEXT NOT NULL
+);

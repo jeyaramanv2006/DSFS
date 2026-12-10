@@ -41,12 +41,4 @@ export class ExpirationSweeper {
       this.running = false;
     }
   }
-
-  public start(intervalMs: number, onError: (error: unknown) => void = () => {}): () => void {
-    const timer = setInterval(() => {
-      this.sweep().catch(onError);
-    }, intervalMs);
-    timer.unref();
-    return () => clearInterval(timer);
-  }
 }

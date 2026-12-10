@@ -48,7 +48,7 @@ describe('MetadataDatabase', () => {
     const database = new MetadataDatabase(path);
     expect(database.db.pragma('user_version', { simple: true })).toBe(SCHEMA_VERSION);
     const tables = database.db.prepare("SELECT name FROM sqlite_master WHERE type = 'table'").pluck().all();
-    expect(tables).toEqual(['transfers']);
+    expect(tables).toEqual(['transfers', 'upload_quota', 'settings']);
     expect(database.createTransfer(input).fileId).toMatch(/^[a-f0-9]{32}$/);
     database.close();
     rmSync(dir, { recursive: true, force: true });

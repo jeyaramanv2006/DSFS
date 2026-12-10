@@ -5,7 +5,8 @@ import { fileURLToPath } from 'node:url';
 import { ExpirationSweeper } from './cleanup/cleanup.js';
 import { limitsFromEnv, positiveInt } from './config.js';
 import { MetadataDatabase } from './db/database.js';
-import { buildApiServer } from './server.js';
+import { UsageGuard } from './hardening/usage.js';
+import { buildApiServer, parseTrustProxy } from './server.js';
 import { S3BlobStore, s3ConfigFromEnv } from './storage/s3-blob-store.js';
 
 const packageDir = resolve(dirname(fileURLToPath(import.meta.url)), '..');
@@ -22,16 +23,28 @@ await mkdir(dirname(resolve(databasePath)), { recursive: true });
 const database = new MetadataDatabase(databasePath);
 const blobs = new S3BlobStore(s3ConfigFromEnv());
 
-const app = buildApiServer(database, blobs, { logger: true, limits });
+const usage = new UsageGuard(database, {
+  maxTotalStorageBytes: positiveInt(process.env.MAX_TOTAL_STORAGE_BYTES, 8 * 1024 ** 3),
+  dailyUploadBytesPerClient: positiveInt(process.env.DAILY_UPLOAD_BYTES_PER_CLIENT, 2 * 1024 ** 3),
+});
+
+const app = buildApiServer(database, blobs, {
+  logger: true,
+  limits,
+  usage,
+  trustProxy: parseTrustProxy(process.env.TRUST_PROXY),
+});
 
 const sweeper = new ExpirationSweeper(database, blobs, {
   downloadGraceMs: limits.downloadUrlTtlSeconds * 1000,
   staleUploadMs: limits.staleUploadSeconds * 1000,
 });
-const stopSweeper = sweeper.start(
-  positiveInt(process.env.SWEEP_INTERVAL_MS, 60_000),
-  (error) => app.log.error({ err: error }, 'expiration sweep failed'),
-);
+const sweepTimer = setInterval(() => {
+  usage.pruneQuotas();
+  sweeper.sweep().catch((error) => app.log.error({ err: error }, 'expiration sweep failed'));
+}, positiveInt(process.env.SWEEP_INTERVAL_MS, 60_000));
+sweepTimer.unref();
+const stopSweeper = () => clearInterval(sweepTimer);
 
 let shuttingDown = false;
 const shutdown = async (signal: string) => {

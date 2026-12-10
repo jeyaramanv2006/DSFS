@@ -3,6 +3,7 @@ import { timingSafeEqual } from 'node:crypto';
 import type { TransferLimits } from '../config.js';
 import type { MetadataDatabase, TransferRow } from '../db/database.js';
 import { RouteRateLimiter, rateLimit } from '../hardening/rate-limit.js';
+import { UsageGuard } from '../hardening/usage.js';
 import { hashToken, isTokenHex } from '../services/tokens.js';
 import { chunkKey, transferPrefix, type BlobStore } from '../storage/blob-store.js';
 
@@ -73,6 +74,7 @@ export function registerTransferRoutes(
   blobs: BlobStore,
   limits: TransferLimits,
   limiter = new RouteRateLimiter(),
+  usage = new UsageGuard(database),
 ): void {
   const notFound = (reply: FastifyReply) => reply.code(404).send({ error: 'TRANSFER_NOT_FOUND' });
 
@@ -92,9 +94,9 @@ export function registerTransferRoutes(
       if (!isValidInit(body, limits)) {
         return reply.code(400).send({ error: 'VALIDATION_ERROR' });
       }
-      let created;
+      let outcome;
       try {
-        created = database.createTransfer({
+        outcome = usage.reserveAndRun(request.ip, body.totalSizeBytes, () => database.createTransfer({
           authToken: body.authToken,
           totalSizeBytes: body.totalSizeBytes,
           chunkCount: body.chunkCount,
@@ -102,13 +104,16 @@ export function registerTransferRoutes(
           encryptedFileName: body.encryptedFileName ?? null,
           ttlSeconds: body.ttlSeconds,
           maxDownloads: body.maxDownloads ?? 1,
-        });
+        }));
       } catch (error) {
         if (error instanceof Error && error.message === 'DUPLICATE_CAPABILITY') {
           return reply.code(409).send({ error: 'DUPLICATE_CAPABILITY' });
         }
         throw error;
       }
+      if (outcome === 'STORAGE_FULL') return reply.code(503).send({ error: 'STORAGE_FULL' });
+      if (outcome === 'QUOTA_EXCEEDED') return reply.code(429).send({ error: 'QUOTA_EXCEEDED' });
+      const { created } = outcome;
       const shape = {
         total_size_bytes: body.totalSizeBytes,
         chunk_size_bytes: body.chunkSizeBytes,
