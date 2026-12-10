@@ -20,6 +20,8 @@ import { LegalPage } from './components/LegalPage.js';
 import { ReportForm } from './components/ReportForm.js';
 import { openDownloadSink, registerDownloadWorker, type DownloadSink } from './save.js';
 import { TransferProvider, useTransferState } from './context/TransferContext.js';
+import '@fontsource-variable/inter';
+import '@fontsource-variable/jetbrains-mono';
 import './styles.css';
 
 type AppMode = 'home' | 'send' | 'download' | 'terms' | 'privacy';
