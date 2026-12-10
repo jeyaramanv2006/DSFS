@@ -3,6 +3,7 @@ import { timingSafeEqual } from 'node:crypto';
 import type { TransferLimits } from '../config.js';
 import type { MetadataDatabase, TransferRow } from '../db/database.js';
 import { RouteRateLimiter, rateLimit } from '../hardening/rate-limit.js';
+import type { ProofOfWork } from '../hardening/proof-of-work.js';
 import { UsageGuard } from '../hardening/usage.js';
 import { hashToken, isTokenHex } from '../services/tokens.js';
 import { chunkKey, transferPrefix, type BlobStore } from '../storage/blob-store.js';
@@ -19,6 +20,7 @@ interface InitBody {
   encryptedFileName?: string | null;
   ttlSeconds: number;
   maxDownloads?: number;
+  pow?: unknown;
 }
 
 interface FileIdParams {
@@ -75,6 +77,7 @@ export function registerTransferRoutes(
   limits: TransferLimits,
   limiter = new RouteRateLimiter(),
   usage = new UsageGuard(database),
+  proofOfWork?: ProofOfWork,
 ): void {
   const notFound = (reply: FastifyReply) => reply.code(404).send({ error: 'TRANSFER_NOT_FOUND' });
 
@@ -86,6 +89,12 @@ export function registerTransferRoutes(
     return transfer;
   };
 
+  /** A fresh proof-of-work challenge that must be solved before creating a transfer. */
+  app.get('/api/challenge', { preHandler: rateLimit(limiter, 'challenge') }, async (_request, reply) => {
+    if (!proofOfWork?.enabled) return reply.code(200).send({ challenge: null, difficulty: 0 });
+    return reply.code(200).send(proofOfWork.issue());
+  });
+
   app.post<{ Body: Partial<InitBody> }>(
     '/api/transfers',
     { preHandler: rateLimit(limiter, 'init') },
@@ -93,6 +102,9 @@ export function registerTransferRoutes(
       const body = request.body ?? {};
       if (!isValidInit(body, limits)) {
         return reply.code(400).send({ error: 'VALIDATION_ERROR' });
+      }
+      if (proofOfWork && !proofOfWork.redeem(body.pow)) {
+        return reply.code(403).send({ error: 'PROOF_OF_WORK_REQUIRED' });
       }
       let outcome;
       try {

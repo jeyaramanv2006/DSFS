@@ -1,4 +1,5 @@
 import Database from 'better-sqlite3';
+import { randomBytes } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { createFileId, createToken, hashToken } from '../services/tokens.js';
@@ -180,6 +181,14 @@ export class MetadataDatabase {
   /** Permanently remove a transfer's metadata. */
   public deleteTransfer(fileId: string): void {
     this.db.prepare('DELETE FROM transfers WHERE file_id = ?').run(fileId);
+  }
+
+  /** A random 32-byte server secret, created on first use and kept across restarts. */
+  public getOrCreateSecret(name: string): Buffer {
+    this.db.prepare('INSERT OR IGNORE INTO settings (key, value) VALUES (?, ?)')
+      .run(`secret:${name}`, randomBytes(32).toString('hex'));
+    const value = this.db.prepare('SELECT value FROM settings WHERE key = ?').pluck().get(`secret:${name}`) as string;
+    return Buffer.from(value, 'hex');
   }
 
   public close(): void {

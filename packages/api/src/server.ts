@@ -2,6 +2,7 @@ import Fastify, { type FastifyInstance } from 'fastify';
 import { DEFAULT_LIMITS, type TransferLimits } from './config.js';
 import type { MetadataDatabase } from './db/database.js';
 import { createLoggerOptions } from './hardening/logging.js';
+import type { ProofOfWork } from './hardening/proof-of-work.js';
 import { RouteRateLimiter } from './hardening/rate-limit.js';
 import { UsageGuard } from './hardening/usage.js';
 import { registerTransferRoutes } from './routes/transfers.js';
@@ -12,6 +13,8 @@ export interface ApiServerOptions {
   limits?: TransferLimits;
   rateLimiter?: RouteRateLimiter;
   usage?: UsageGuard;
+  /** Required for creating transfers when set (always set in production). */
+  proofOfWork?: ProofOfWork;
   /**
    * Fastify trustProxy setting. Behind a reverse proxy this must be set (true,
    * or the proxy's address/CIDR) or every client shares the proxy's IP.
@@ -37,6 +40,7 @@ export function buildApiServer(
     options.limits ?? DEFAULT_LIMITS,
     options.rateLimiter,
     options.usage ?? new UsageGuard(database),
+    options.proofOfWork,
   );
   app.get('/api/health', async () => ({ status: 'ok' }));
   return app;

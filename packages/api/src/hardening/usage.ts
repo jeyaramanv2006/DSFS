@@ -1,4 +1,4 @@
-import { createHmac, randomBytes } from 'node:crypto';
+import { createHmac } from 'node:crypto';
 import type { MetadataDatabase } from '../db/database.js';
 
 export interface UsageLimits {
@@ -31,14 +31,7 @@ export class UsageGuard {
     private readonly database: MetadataDatabase,
     private readonly limits: UsageLimits = DEFAULT_USAGE_LIMITS,
   ) {
-    const db = database.db;
-    let stored = db.prepare("SELECT value FROM settings WHERE key = 'ip_hash_key'").pluck().get() as string | undefined;
-    if (!stored) {
-      stored = randomBytes(32).toString('hex');
-      db.prepare("INSERT OR IGNORE INTO settings (key, value) VALUES ('ip_hash_key', ?)").run(stored);
-      stored = db.prepare("SELECT value FROM settings WHERE key = 'ip_hash_key'").pluck().get() as string;
-    }
-    this.ipKey = Buffer.from(stored, 'hex');
+    this.ipKey = database.getOrCreateSecret('ip-hash');
   }
 
   public clientHash(ip: string): string {

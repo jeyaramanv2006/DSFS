@@ -5,6 +5,7 @@ import { fileURLToPath } from 'node:url';
 import { ExpirationSweeper } from './cleanup/cleanup.js';
 import { limitsFromEnv, positiveInt } from './config.js';
 import { MetadataDatabase } from './db/database.js';
+import { ProofOfWork } from './hardening/proof-of-work.js';
 import { UsageGuard } from './hardening/usage.js';
 import { buildApiServer, parseTrustProxy } from './server.js';
 import { S3BlobStore, s3ConfigFromEnv } from './storage/s3-blob-store.js';
@@ -32,6 +33,10 @@ const app = buildApiServer(database, blobs, {
   logger: true,
   limits,
   usage,
+  proofOfWork: new ProofOfWork(database.getOrCreateSecret('proof-of-work'), {
+    difficulty: Number(process.env.POW_DIFFICULTY ?? 18),
+    challengeTtlMs: 10 * 60_000,
+  }),
   trustProxy: parseTrustProxy(process.env.TRUST_PROXY),
 });
 

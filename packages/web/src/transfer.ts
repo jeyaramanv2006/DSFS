@@ -7,6 +7,7 @@ import {
   encryptChunk,
   encryptFilename,
   generateSecret,
+  solveChallenge,
 } from '@voidshare/shared';
 
 /** AES-GCM adds a 12-byte IV and 16-byte tag to every chunk. */
@@ -88,6 +89,8 @@ async function responseJson(response: Response): Promise<any> {
   switch (response.status) {
     case 400:
       throw new Error('The transfer request was rejected. The file may be too large.');
+    case 403:
+      throw new Error('The anti-spam check failed. Please try again.');
     case 404:
       throw new Error('Transfer not found. The link may be wrong, or the file was already deleted.');
     case 409:
@@ -95,7 +98,13 @@ async function responseJson(response: Response): Promise<any> {
     case 410:
       throw new Error('This transfer has expired or reached its download limit.');
     case 429:
-      throw new Error('Too many requests. Please wait a minute and try again.');
+      throw new Error(code === 'QUOTA_EXCEEDED'
+        ? 'You have reached today\'s upload limit. Please try again tomorrow.'
+        : 'Too many requests. Please wait a minute and try again.');
+    case 503:
+      throw new Error(code === 'STORAGE_FULL'
+        ? 'The service is at capacity right now. Please try again later.'
+        : 'The service is temporarily unavailable. Please try again.');
     default:
       throw new Error(`The server could not complete the request (HTTP ${response.status}).`);
   }
@@ -142,6 +151,10 @@ export async function uploadFile(file: File, options: UploadOptions = {}): Promi
   const { encKey, authToken } = await deriveKeys(secret);
   const chunkCount = Math.max(1, Math.ceil(file.size / PLAIN_CHUNK_SIZE_BYTES));
 
+  onProgress?.({ stage: 'preparing', chunkIndex: 0, chunkCount, percent: 3, message: 'Running anti-spam check…' });
+  const { challenge, difficulty } = await responseJson(await fetch('/api/challenge', { signal }));
+  const pow = challenge ? { challenge, nonce: await solveChallenge(challenge, difficulty, { signal }) } : undefined;
+
   const init = await responseJson(await fetch('/api/transfers', {
     method: 'POST',
     headers: { 'content-type': 'application/json' },
@@ -154,6 +167,7 @@ export async function uploadFile(file: File, options: UploadOptions = {}): Promi
       encryptedFileName: await encryptFilename(file.name, secret),
       ttlSeconds,
       maxDownloads,
+      pow,
     }),
   }));
   const uploadUrls = init.uploadUrls as Array<{ chunkIndex: number; url: string }>;
