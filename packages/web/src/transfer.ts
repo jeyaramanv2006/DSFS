@@ -9,6 +9,7 @@ import {
   generateSecret,
   solveChallenge,
 } from '@voidshare/shared';
+import type { DownloadSink } from './save.js';
 
 /** AES-GCM adds a 12-byte IV and 16-byte tag to every chunk. */
 const CHUNK_OVERHEAD_BYTES = 28;
@@ -54,11 +55,6 @@ export interface DownloadProgress {
 export interface DownloadOptions {
   signal?: AbortSignal;
   onProgress?: (progress: DownloadProgress) => void;
-}
-
-export interface DownloadResult {
-  bytes: Uint8Array;
-  encryptedFileName: string | null;
 }
 
 export interface TransferPreview {
@@ -229,50 +225,53 @@ export async function resolveTransfer(secret: string, options: { signal?: AbortS
   };
 }
 
-/** Uses up one download, then fetches and decrypts every chunk. */
-export async function downloadFile(secret: string, options: DownloadOptions = {}): Promise<DownloadResult> {
+/**
+ * Uses up one download, then fetches and decrypts every chunk and writes them
+ * to `sink` in order. At most CONCURRENCY chunks are held in memory at once.
+ */
+export async function downloadFile(secret: string, sink: DownloadSink, options: DownloadOptions = {}): Promise<void> {
   const { signal, onProgress } = options;
-  if (signal?.aborted) throw abortError();
+  try {
+    if (signal?.aborted) throw abortError();
+    onProgress?.({ stage: 'authorizing', chunkIndex: 0, chunkCount: 1, percent: 2, message: 'Requesting access…' });
+    const { encKey, authToken } = await deriveKeys(secret);
+    const access = await responseJson(await fetch('/api/transfers/access', {
+      method: 'POST',
+      headers: { authorization: `Bearer ${bytesToHex(authToken)}` },
+      signal,
+    }));
+    const chunkCount: number = access.chunkCount;
+    const urls = access.downloadUrls as Array<{ chunkIndex: number; url: string }>;
 
-  onProgress?.({ stage: 'authorizing', chunkIndex: 0, chunkCount: 1, percent: 2, message: 'Requesting access…' });
-  const { encKey, authToken } = await deriveKeys(secret);
-  const access = await responseJson(await fetch('/api/transfers/access', {
-    method: 'POST',
-    headers: { authorization: `Bearer ${bytesToHex(authToken)}` },
-    signal,
-  }));
-  const chunkCount: number = access.chunkCount;
-  const urls = access.downloadUrls as Array<{ chunkIndex: number; url: string }>;
-  const chunks: Uint8Array[] = new Array(chunkCount);
+    const fetchChunk = async ({ chunkIndex, url }: { chunkIndex: number; url: string }) => {
+      const response = await fetchWithRetry(url, { signal });
+      if (!response.ok) throw new Error(`Chunk ${chunkIndex + 1} could not be downloaded.`);
+      const ciphertext = new Uint8Array(await response.arrayBuffer());
+      try {
+        return await decryptChunk(encKey, ciphertext, createChunkAad(access.fileId, chunkIndex, chunkCount));
+      } catch {
+        throw new Error(`Chunk ${chunkIndex + 1} failed authentication. The file may have been tampered with.`);
+      }
+    };
 
-  let done = 0;
-  await withConcurrency(urls, async ({ chunkIndex, url }) => {
-    const response = await fetchWithRetry(url, { signal });
-    if (!response.ok) throw new Error(`Chunk ${chunkIndex + 1} could not be downloaded.`);
-    const ciphertext = new Uint8Array(await response.arrayBuffer());
-    try {
-      chunks[chunkIndex] = await decryptChunk(encKey, ciphertext, createChunkAad(access.fileId, chunkIndex, chunkCount));
-    } catch {
-      throw new Error(`Chunk ${chunkIndex + 1} failed authentication. The file may have been tampered with.`);
+    for (let start = 0; start < urls.length; start += CONCURRENCY) {
+      const batch = await Promise.all(urls.slice(start, start + CONCURRENCY).map(fetchChunk));
+      for (const plaintext of batch) await sink.write(plaintext);
+      const done = Math.min(start + CONCURRENCY, urls.length);
+      onProgress?.({
+        stage: 'fetching',
+        chunkIndex: done,
+        chunkCount,
+        percent: Math.round(5 + (done / chunkCount) * 93),
+        message: `Downloaded and decrypted ${done} of ${chunkCount} chunks`,
+      });
     }
-    done += 1;
-    onProgress?.({
-      stage: 'fetching',
-      chunkIndex: done,
-      chunkCount,
-      percent: Math.round(5 + (done / chunkCount) * 93),
-      message: `Downloaded and decrypted ${done} of ${chunkCount} chunks`,
-    });
-  });
-
-  const bytes = new Uint8Array(chunks.reduce((sum, chunk) => sum + chunk.byteLength, 0));
-  let offset = 0;
-  for (const chunk of chunks) {
-    bytes.set(chunk, offset);
-    offset += chunk.byteLength;
+    await sink.close();
+    onProgress?.({ stage: 'complete', chunkIndex: chunkCount, chunkCount, percent: 100, message: 'Decrypted and verified.' });
+  } catch (error) {
+    await sink.abort().catch(() => {});
+    throw error;
   }
-  onProgress?.({ stage: 'complete', chunkIndex: chunkCount, chunkCount, percent: 100, message: 'Decrypted and verified.' });
-  return { bytes, encryptedFileName: access.encryptedFileName ?? null };
 }
 
 export type ReportCategory = 'malware' | 'illegal' | 'copyright' | 'other';

@@ -1,7 +1,6 @@
 import React, { useMemo, useRef, useState, useEffect, type ChangeEvent, type DragEvent } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import {
-  decryptFilename,
   encodeRetrievalCode,
   decodeRetrievalCode,
   isValidRetrievalCode,
@@ -19,6 +18,7 @@ import {
 import { GradientBars } from './components/ui/GradientBars.js';
 import { LegalPage } from './components/LegalPage.js';
 import { ReportForm } from './components/ReportForm.js';
+import { openDownloadSink, registerDownloadWorker, type DownloadSink } from './save.js';
 import { TransferProvider, useTransferState } from './context/TransferContext.js';
 import './styles.css';
 
@@ -26,7 +26,27 @@ type AppMode = 'home' | 'send' | 'download' | 'terms' | 'privacy';
 type SendStep = 'select' | 'configure' | 'review' | 'uploading' | 'result';
 type DownloadStep = 'input' | 'ready' | 'busy' | 'done' | 'error';
 
-const MAX_FILE_SIZE_BYTES = 200 * 1024 * 1024; // 200 MB
+const DEFAULT_MAX_FILE_SIZE_BYTES = 1024 * 1024 * 1024;
+let maxFileSizePromise: Promise<number> | null = null;
+
+/** The server's plaintext size limit (GET /api/limits), fetched once. */
+function useMaxFileSize(): number {
+  const [maxFileSize, setMaxFileSize] = useState(DEFAULT_MAX_FILE_SIZE_BYTES);
+  useEffect(() => {
+    maxFileSizePromise ??= fetch('/api/limits')
+      .then((response) => (response.ok ? response.json() : null))
+      .then((limits) => (typeof limits?.maxFileSizeBytes === 'number' ? limits.maxFileSizeBytes : DEFAULT_MAX_FILE_SIZE_BYTES))
+      .catch(() => DEFAULT_MAX_FILE_SIZE_BYTES);
+    let active = true;
+    void maxFileSizePromise.then((value) => {
+      if (active) setMaxFileSize(value);
+    });
+    return () => {
+      active = false;
+    };
+  }, []);
+  return maxFileSize;
+}
 
 const EXPIRATION_OPTIONS = [
   { label: '1 Hour', seconds: 3600, desc: 'Quick ephemeral transfer' },
@@ -192,6 +212,7 @@ function Shell({
   onNavigate: (target: 'terms' | 'privacy') => void;
 }) {
   const { transferStatus, currentSweep } = useTransferState();
+  const maxFileSize = useMaxFileSize();
   return (
     <>
       {/* Background Animated Gradient Bars (React Bits Pro - Midnight Precision) */}
@@ -240,8 +261,8 @@ function Shell({
 
         <footer className="footer">
           <div className="footer-content">
-            <span>The master key stays exclusively in the URL fragment (#secret). Storage nodes retain zero keys.</span>
-            <span>Max lifetime: 48h · Max size: 200MB</span>
+            <span>The key stays in the link after #, which is never sent to the server.</span>
+            <span>Max lifetime: 48h · Max size: {formatBytes(maxFileSize)}</span>
             <span className="footer-links">
               <a href="/terms" onClick={(e) => { e.preventDefault(); onNavigate('terms'); }}>Terms</a>
               <a href="/privacy" onClick={(e) => { e.preventDefault(); onNavigate('privacy'); }}>Privacy</a>
@@ -262,6 +283,7 @@ function HomeLanding({
   onSelectDownload: () => void;
 }) {
   const { triggerSweep } = useTransferState();
+  const maxFileSize = useMaxFileSize();
   const [activeCard, setActiveCard] = useState<'send' | 'download' | null>(null);
   const clickTimerRef = useRef<number | null>(null);
 
@@ -308,7 +330,7 @@ function HomeLanding({
           Share files.<br />Without the noise.
         </h1>
         <p className="landing-subtitle">
-          In-browser WebCrypto AES-256-GCM encryption with atomic lease tracking and automatic 48-hour self-destruction.
+          Files are encrypted in your browser with AES-256-GCM and deleted automatically after their download limit or at most 48 hours.
         </p>
       </div>
 
@@ -330,7 +352,7 @@ function HomeLanding({
               Choose a file, configure access parameters, and generate a secure sharing link.
             </p>
             <ul className="intent-highlights">
-              <li>Up to 200 MB per transfer</li>
+              <li>Up to {formatBytes(maxFileSize)} per transfer</li>
               <li>Download limits from 1 to 100</li>
               <li>Auto-expiration up to 48 hours</li>
               <li>Local AES-256-GCM encryption</li>
@@ -362,9 +384,9 @@ function HomeLanding({
               Enter a sharing link you received to access and decrypt the file.
             </p>
             <ul className="intent-highlights">
-              <li>Direct storage node streaming</li>
+              <li>Streams straight to disk</li>
               <li>In-memory client decryption</li>
-              <li>Integrity verified via SHA-256</li>
+              <li>Tampering detected by AES-GCM</li>
               <li>No account or installation</li>
             </ul>
           </div>
@@ -385,11 +407,11 @@ function HomeLanding({
         </div>
         <div className="trust-item">
           <strong>48-Hour Purge Window</strong>
-          <span>All transfer ciphertext is purged from storage nodes within 48 hours.</span>
+          <span>Every encrypted file is deleted within 48 hours, or sooner once downloaded.</span>
         </div>
         <div className="trust-item">
           <strong>URL Fragment Key</strong>
-          <span>The master key lives in #secret and is never transmitted to the coordinator.</span>
+          <span>The key lives in the link after #, which browsers never send to the server.</span>
         </div>
       </div>
 
@@ -403,6 +425,7 @@ function SendFlow({ onBackToHome }: { onBackToHome: () => void }) {
   const [step, setStep] = useState<SendStep>('select');
   const [file, setFile] = useState<File | null>(null);
   const [downloadLimit, setDownloadLimit] = useState<number>(1);
+  const maxFileSize = useMaxFileSize();
   const [ttlSeconds, setTtlSeconds] = useState<number>(86400); // 24h default
   const [uploadProgress, setUploadProgress] = useState<UploadProgress | null>(null);
   const [uploadResult, setUploadResult] = useState<UploadResult | null>(null);
@@ -426,10 +449,10 @@ function SendFlow({ onBackToHome }: { onBackToHome: () => void }) {
     setError(null);
     if (!selectedFile) return;
 
-    if (selectedFile.size > MAX_FILE_SIZE_BYTES) {
+    if (selectedFile.size > maxFileSize) {
       setError({
         title: 'File Exceeds Limit',
-        message: `The selected file (${formatBytes(selectedFile.size)}) exceeds the maximum allowed size of 200 MB.`,
+        message: `The selected file (${formatBytes(selectedFile.size)}) exceeds the maximum allowed size of ${formatBytes(maxFileSize)}.`,
         hint: 'Please choose a smaller file or compress it before sending.',
       });
       return;
@@ -587,7 +610,7 @@ function SendFlow({ onBackToHome }: { onBackToHome: () => void }) {
           <div className="wizard-card-header">
             <h2>Select File</h2>
             <p className="muted">
-              Choose a file up to 200 MB. Encryption and chunking begin after confirmation.
+              Choose a file up to {formatBytes(maxFileSize)}. Encryption and chunking begin after confirmation.
             </p>
           </div>
 
@@ -608,7 +631,7 @@ function SendFlow({ onBackToHome }: { onBackToHome: () => void }) {
               <input ref={fileInputRef} type="file" onChange={onFileInputChange} hidden />
               <span className="drop-icon">＋</span>
               <strong>Drop a file here or browse</strong>
-              <span>Supports any file format up to 200 MB</span>
+              <span>Supports any file format up to {formatBytes(maxFileSize)}</span>
               <span className="dropzone-badge">AES-256-GCM · Client Encrypted</span>
             </div>
           ) : (
@@ -673,7 +696,7 @@ function SendFlow({ onBackToHome }: { onBackToHome: () => void }) {
               <div className="config-label-group">
                 <label className="config-title">Download Limit</label>
                 <span className="config-desc">
-                  Atomic lease quota before the file is purged from storage nodes.
+                  How many times the file can be downloaded before it is deleted.
                 </span>
               </div>
               <div className="options-grid">
@@ -783,7 +806,7 @@ function SendFlow({ onBackToHome }: { onBackToHome: () => void }) {
           <div className="security-notice">
             <span className="security-icon">🛡️</span>
             <p>
-              Your browser will generate a local 256-bit master key via WebCrypto, encrypt the payload into 4 MiB cipher chunks, and distribute them to storage nodes. The secret key stays in the URL fragment.
+              Your browser will generate a 256-bit key, encrypt the file in 4 MiB chunks and upload only ciphertext. The key stays in the link after #.
             </p>
           </div>
 
@@ -804,7 +827,7 @@ function SendFlow({ onBackToHome }: { onBackToHome: () => void }) {
           <div className="wizard-card-header">
             <h2>Creating Share Link...</h2>
             <p className="muted">
-              Encrypting payload and distributing ciphertext chunks to storage nodes.
+              Encrypting the file and uploading ciphertext chunks.
             </p>
           </div>
 
@@ -912,7 +935,7 @@ function SendResultCard({
       </div>
 
       <p className="success-desc">
-        Recipients can access and decrypt this file using either the <strong>Share Link</strong> or the <strong>Retrieval Code</strong> below. The encryption key is held locally and was never sent to the coordinator.
+        Recipients can access and decrypt this file using either the <strong>Share Link</strong> or the <strong>Retrieval Code</strong> below. The encryption key never left your browser.
       </p>
 
       {/* Credentials Stack */}
@@ -1148,6 +1171,20 @@ function DownloadFlow({
       return;
     }
 
+    const name = previewMeta?.fileName || 'voidshare-download';
+    let sink: DownloadSink;
+    try {
+      // Must run before any other await: the save picker needs the click's user activation.
+      sink = await openDownloadSink(name, previewMeta?.fileSizeBytes ?? 0);
+    } catch (cause) {
+      if (cause instanceof DOMException && cause.name === 'AbortError') return;
+      setErrorDetails({
+        title: 'Cannot Save File',
+        message: cause instanceof Error ? cause.message : 'The file could not be saved.',
+      });
+      return;
+    }
+
     setStep('busy');
     setErrorDetails(null);
 
@@ -1156,27 +1193,13 @@ function DownloadFlow({
     startTransfer(transferId, 'download');
 
     try {
-      const result = await downloadFile(activeSecret, {
+      await downloadFile(activeSecret, sink, {
         onProgress: (p) => {
           setProgress(p);
           updateTransfer(transferId, p.percent);
         },
       });
-
-      const name = result.encryptedFileName
-        ? await decryptFilename(result.encryptedFileName, activeSecret)
-        : previewMeta?.fileName || 'voidshare-download';
-
       setDownloadedFileName(name);
-
-      const blob = new Blob([result.bytes as unknown as BlobPart]);
-      const anchor = document.createElement('a');
-      anchor.href = URL.createObjectURL(blob);
-      anchor.download = name;
-      anchor.click();
-      // Revoking immediately can cancel the save in Firefox and Safari.
-      const objectUrl = anchor.href;
-      window.setTimeout(() => URL.revokeObjectURL(objectUrl), 60_000);
 
       finishTransfer(transferId, 'completed');
       activeDownloadIdRef.current = null;
@@ -1190,8 +1213,6 @@ function DownloadFlow({
       let hint = 'Contact the sender if you believe this transfer should still be active.';
       if (msg.includes('expired') || msg.includes('limit')) {
         hint = 'Files are deleted immediately once the download limit is reached or the expiration time passes.';
-      } else if (msg.includes('progress')) {
-        hint = 'Another download is currently acquiring chunks for this link. Wait a moment and try again.';
       }
 
       setErrorDetails({
@@ -1331,7 +1352,7 @@ function DownloadFlow({
             <p className="muted">
               {previewMeta
                 ? `${formatBytes(previewMeta.fileSizeBytes)} · Verified locally with 256-bit AES-GCM`
-                : 'Ciphertext chunks will stream from storage nodes and decrypt locally in your browser.'}
+                : 'Encrypted chunks are decrypted locally in your browser.'}
             </p>
           </div>
 
@@ -1389,7 +1410,7 @@ function DownloadFlow({
           <div className="security-notice">
             <span className="security-icon">🛡️</span>
             <p>
-              Click <strong>Download File</strong> to acquire an atomic download lease token, stream the encrypted chunks from storage nodes, verify SHA-256 integrity, and save the decrypted file.
+              Clicking <strong>Download File</strong> uses one of the remaining downloads. Chunks are decrypted and verified in your browser and streamed straight to disk.
             </p>
           </div>
 
@@ -1417,7 +1438,7 @@ function DownloadFlow({
           <div className="wizard-card-header">
             <h2>Decrypting in Browser...</h2>
             <p className="muted">
-              Streaming ciphertext from storage nodes and assembling decrypted payload.
+              Downloading, decrypting and verifying each chunk.
             </p>
           </div>
 
@@ -1431,7 +1452,7 @@ function DownloadFlow({
             <div className="progress-meta">
               <span className="progress-percent">{progress?.percent ?? 25}%</span>
               <span className="progress-message">
-                {progress?.message ?? 'Connecting to storage nodes...'}
+                {progress?.message ?? 'Connecting…'}
               </span>
             </div>
           </div>
@@ -1486,3 +1507,4 @@ const hotModule = (import.meta as ImportMeta & { hot?: { data: { root?: Root } }
 const root = hotModule?.data.root ?? createRoot(rootElement);
 if (hotModule) hotModule.data.root = root;
 root.render(<App />);
+registerDownloadWorker();

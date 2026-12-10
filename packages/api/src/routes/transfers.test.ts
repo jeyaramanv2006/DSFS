@@ -211,3 +211,13 @@ describe('download', () => {
     expect((await access(transfer.authToken)).statusCode).toBe(410);
   });
 });
+
+describe('limits', () => {
+  it('publishes the plaintext size limit, leaving room for encryption overhead', async () => {
+    const response = await app.inject({ method: 'GET', url: '/api/limits' });
+    expect(response.statusCode).toBe(200);
+    const { maxFileSizeBytes } = response.json();
+    const chunkCount = Math.ceil(maxFileSizeBytes / (4 * 1024 * 1024));
+    expect(maxFileSizeBytes + chunkCount * CHUNK_OVERHEAD_BYTES).toBeLessThanOrEqual(DEFAULT_LIMITS.maxFileSizeBytes);
+  });
+});

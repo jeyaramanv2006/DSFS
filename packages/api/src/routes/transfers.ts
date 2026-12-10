@@ -89,6 +89,17 @@ export function registerTransferRoutes(
     return transfer;
   };
 
+  /** Public limits so the web app can validate before encrypting anything. */
+  app.get('/api/limits', async (_request, reply) => {
+    // Per-chunk AES-GCM overhead of the default 4 MiB chunks, rounded up generously.
+    const overhead = Math.ceil(limits.maxFileSizeBytes / (4 * 1024 * 1024) + 1) * CHUNK_OVERHEAD_BYTES;
+    return reply.code(200).send({
+      maxFileSizeBytes: limits.maxFileSizeBytes - overhead,
+      maxDownloadsLimit: limits.maxDownloadsLimit,
+      allowedTtlSeconds: limits.allowedTtlSeconds,
+    });
+  });
+
   /** A fresh proof-of-work challenge that must be solved before creating a transfer. */
   app.get('/api/challenge', { preHandler: rateLimit(limiter, 'challenge') }, async (_request, reply) => {
     if (!proofOfWork?.enabled) return reply.code(200).send({ challenge: null, difficulty: 0 });
