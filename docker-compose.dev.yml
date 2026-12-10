@@ -1,0 +1,29 @@
+# Local development: MinIO as an S3-compatible bucket.
+# Usage: docker compose -f docker-compose.dev.yml up -d, then npm run dev:api and npm run dev:web
+# with the MinIO values from .env.example.
+services:
+  minio:
+    image: minio/minio:latest
+    command: server /data --console-address ":9090"
+    environment:
+      MINIO_ROOT_USER: voidshare
+      MINIO_ROOT_PASSWORD: voidshare-dev-secret
+    ports:
+      - "9000:9000"
+      - "9090:9090"
+    volumes:
+      - minio-data:/data
+
+  minio-init:
+    image: minio/mc:latest
+    depends_on:
+      - minio
+    entrypoint: >
+      /bin/sh -c "
+      until mc alias set local http://minio:9000 voidshare voidshare-dev-secret; do sleep 1; done;
+      mc mb --ignore-existing local/voidshare;
+      mc ilm rule add --expire-days 3 local/voidshare || true;
+      "
+
+volumes:
+  minio-data:

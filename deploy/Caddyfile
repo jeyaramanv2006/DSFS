@@ -1,0 +1,12 @@
+{$DOMAIN} {
+	encode zstd gzip
+
+	header {
+		Strict-Transport-Security "max-age=31536000; includeSubDomains"
+		-Server
+	}
+
+	# Caddy writes no access logs unless configured to; keep it that way so
+	# visitor IPs are not recorded.
+	reverse_proxy app:8080
+}

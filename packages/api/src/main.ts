@@ -18,6 +18,12 @@ for (const candidate of [resolve(process.cwd(), '.env'), resolve(packageDir, '.e
   }
 }
 
+/** The built web app: WEB_ROOT, or packages/web/dist next to this package. */
+function resolveWebRoot(): string | undefined {
+  const candidate = process.env.WEB_ROOT ?? resolve(packageDir, '../web/dist');
+  return existsSync(resolve(candidate, 'index.html')) ? resolve(candidate) : undefined;
+}
+
 const limits = limitsFromEnv();
 const databasePath = process.env.DB_PATH ?? './data/voidshare.db';
 await mkdir(dirname(resolve(databasePath)), { recursive: true });
@@ -44,6 +50,8 @@ const app = buildApiServer(database, blobs, {
     challengeTtlMs: 10 * 60_000,
   }),
   trustProxy: parseTrustProxy(process.env.TRUST_PROXY),
+  webRoot: resolveWebRoot(),
+  storageOrigins: [blobs.publicOrigin()],
 });
 
 const sweeper = new ExpirationSweeper(database, blobs, {
