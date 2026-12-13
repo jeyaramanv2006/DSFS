@@ -1,0 +1,39 @@
+# Production: the app behind Caddy, which obtains HTTPS certificates automatically.
+# Usage: cp .env.example .env, fill it in, set DOMAIN, then `docker compose up -d --build`.
+services:
+  app:
+    build:
+      context: .
+      args:
+        VITE_CONTACT_EMAIL: ${VITE_CONTACT_EMAIL:-}
+    env_file: .env
+    environment:
+      # Only Caddy can reach the app, so trusting X-Forwarded-For is safe.
+      TRUST_PROXY: "true"
+      DB_PATH: /data/voidshare.db
+    volumes:
+      - app-data:/data
+    restart: unless-stopped
+    mem_limit: 384m
+
+  caddy:
+    image: caddy:2-alpine
+    depends_on:
+      - app
+    ports:
+      - "80:80"
+      - "443:443"
+      - "443:443/udp"
+    environment:
+      DOMAIN: ${DOMAIN:?set DOMAIN in .env, e.g. voidshare.duckdns.org}
+    volumes:
+      - ./deploy/Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy-data:/data
+      - caddy-config:/config
+    restart: unless-stopped
+    mem_limit: 128m
+
+volumes:
+  app-data:
+  caddy-data:
+  caddy-config:

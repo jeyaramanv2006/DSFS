@@ -9,7 +9,8 @@
   "scripts": {
     "build": "npm run build --workspaces",
     "test": "vitest run",
-    "dev:nodes": "node scripts/run-storage-nodes.mjs"
+    "dev:api": "npm run dev -w packages/api",
+    "dev:web": "npm run dev -w packages/web"
   },
   "devDependencies": {
     "@types/better-sqlite3": "^9.6.0",

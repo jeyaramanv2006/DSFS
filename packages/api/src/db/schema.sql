@@ -1,90 +1,46 @@
 PRAGMA foreign_keys = ON;
 
+-- Only what is needed to serve a transfer until it expires. Rows are hard-deleted.
 CREATE TABLE IF NOT EXISTS transfers (
   file_id TEXT PRIMARY KEY,
-  capability_hash TEXT NOT NULL,
-  upload_session_hash TEXT NOT NULL,
-  download_token_hash TEXT,
-  download_token_expires_at TEXT,
-  original_name_encrypted TEXT,
-  total_size_bytes INTEGER NOT NULL CHECK (total_size_bytes >= 0),
+  capability_hash TEXT NOT NULL UNIQUE,
+  upload_token_hash TEXT NOT NULL,
+  encrypted_name TEXT,
+  total_size_bytes INTEGER NOT NULL CHECK (total_size_bytes > 0),
   chunk_count INTEGER NOT NULL CHECK (chunk_count > 0),
   chunk_size_bytes INTEGER NOT NULL CHECK (chunk_size_bytes > 0),
+  -- UPLOADING -> READY -> CONSUMED; DELETING while objects are being removed
   status TEXT NOT NULL,
   download_count INTEGER NOT NULL DEFAULT 0 CHECK (download_count >= 0),
-  max_downloads INTEGER NOT NULL DEFAULT 1 CHECK (max_downloads >= 0),
-  created_at TEXT NOT NULL DEFAULT (datetime('now')),
+  max_downloads INTEGER NOT NULL CHECK (max_downloads > 0),
+  created_at TEXT NOT NULL,
   expires_at TEXT NOT NULL,
-  download_lease_until TEXT,
-  version INTEGER NOT NULL DEFAULT 1
+  last_access_at TEXT
 );
 
 CREATE INDEX IF NOT EXISTS idx_transfers_status_expires_at
   ON transfers(status, expires_at);
 
-CREATE INDEX IF NOT EXISTS idx_transfers_capability_hash
-  ON transfers(capability_hash);
+-- Bytes each client (keyed by a salted hash of its IP) declared per UTC day.
+CREATE TABLE IF NOT EXISTS upload_quota (
+  client_hash TEXT NOT NULL,
+  day TEXT NOT NULL,
+  bytes INTEGER NOT NULL,
+  PRIMARY KEY (client_hash, day)
+);
 
-CREATE TABLE IF NOT EXISTS chunks (
-  chunk_id TEXT PRIMARY KEY,
+CREATE TABLE IF NOT EXISTS settings (
+  key TEXT PRIMARY KEY,
+  value TEXT NOT NULL
+);
+
+-- Abuse reports, removed together with the transfer they are about.
+CREATE TABLE IF NOT EXISTS abuse_reports (
+  id INTEGER PRIMARY KEY,
   file_id TEXT NOT NULL REFERENCES transfers(file_id) ON DELETE CASCADE,
-  chunk_index INTEGER NOT NULL CHECK (chunk_index >= 0),
-  size_bytes INTEGER NOT NULL CHECK (size_bytes >= 0),
-  checksum_sha256 TEXT NOT NULL,
-  status TEXT NOT NULL DEFAULT 'PENDING',
-  UNIQUE(file_id, chunk_index)
+  category TEXT NOT NULL,
+  details TEXT NOT NULL,
+  created_at TEXT NOT NULL
 );
 
-CREATE TABLE IF NOT EXISTS storage_nodes (
-  node_id TEXT PRIMARY KEY,
-  endpoint_url TEXT NOT NULL,
-  status TEXT NOT NULL,
-  total_capacity_bytes INTEGER NOT NULL DEFAULT 0,
-  used_capacity_bytes INTEGER NOT NULL DEFAULT 0,
-  active_operations INTEGER NOT NULL DEFAULT 0,
-  last_heartbeat TEXT NOT NULL DEFAULT (datetime('now'))
-);
-
-CREATE INDEX IF NOT EXISTS idx_storage_nodes_status_heartbeat
-  ON storage_nodes(status, last_heartbeat);
-
-CREATE TABLE IF NOT EXISTS chunk_replicas (
-  replica_id TEXT PRIMARY KEY,
-  chunk_id TEXT NOT NULL REFERENCES chunks(chunk_id) ON DELETE CASCADE,
-  node_id TEXT NOT NULL REFERENCES storage_nodes(node_id),
-  status TEXT NOT NULL DEFAULT 'ACTIVE',
-  created_at TEXT NOT NULL DEFAULT (datetime('now')),
-  UNIQUE(chunk_id, node_id)
-);
-
-CREATE INDEX IF NOT EXISTS idx_replicas_node_status
-  ON chunk_replicas(node_id, status);
-
-CREATE TABLE IF NOT EXISTS chunk_placements (
-  chunk_id TEXT NOT NULL REFERENCES chunks(chunk_id) ON DELETE CASCADE,
-  node_id TEXT NOT NULL REFERENCES storage_nodes(node_id),
-  placement_rank INTEGER NOT NULL CHECK (placement_rank >= 0),
-  created_at TEXT NOT NULL DEFAULT (datetime('now')),
-  PRIMARY KEY (chunk_id, node_id),
-  UNIQUE (chunk_id, placement_rank)
-);
-
-CREATE INDEX IF NOT EXISTS idx_chunk_placements_node
-  ON chunk_placements(node_id);
-
-CREATE TABLE IF NOT EXISTS cluster_events (
-  id TEXT PRIMARY KEY,
-  event_type TEXT NOT NULL,
-  severity TEXT NOT NULL DEFAULT 'INFO',
-  node_id TEXT,
-  file_id TEXT,
-  details TEXT,
-  created_at TEXT NOT NULL DEFAULT (datetime('now'))
-);
-
-CREATE INDEX IF NOT EXISTS idx_cluster_events_created
-  ON cluster_events(created_at DESC);
-
-CREATE INDEX IF NOT EXISTS idx_cluster_events_node
-  ON cluster_events(node_id, created_at DESC);
-
+CREATE INDEX IF NOT EXISTS idx_abuse_reports_file ON abuse_reports(file_id);
